@@ -130,7 +130,8 @@ describe("OrgRoom DO and /org/:orgId routes", () => {
       orgId,
       policies: DEFAULT_ORG_POLICIES,
       revocationEpoch: 0,
-      shares: []
+      shares: [],
+      unreadNotifications: []
     });
 
     // Strict patch validation rejects bad types, unknown keys, negative caps, and empty objects.
@@ -194,7 +195,8 @@ describe("OrgRoom DO and /org/:orgId routes", () => {
       orgId,
       policies: DEFAULT_ORG_POLICIES,
       revocationEpoch: 0,
-      shares: []
+      shares: [],
+      unreadNotifications: []
     });
 
     const stub = env.ORG_ROOMS.get(env.ORG_ROOMS.idFromName(`org1/${orgId}`));

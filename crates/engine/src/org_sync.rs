@@ -1,9 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
-use zeron_proto::{OrgNotification, OrgPolicies, ShareRole, ShareSummary, WorkspaceScope};
+use zeron_proto::{
+    OrgNotification, OrgPolicies, ShareRole, ShareSummary, SharesFeedSnapshot, SubscriptionState,
+    WorkspaceScope,
+};
 use zeron_sync::{OrgClient, OrgRoomEvent, OrgTokenRefresher, SyncError, UrlProvider};
 
 use crate::EngineError;
@@ -16,6 +19,37 @@ pub struct OrgSync {
     inner: Arc<OrgSyncInner>,
 }
 
+const MAX_SEEN_NOTIFICATIONS: usize = 4096;
+
+#[derive(Default)]
+struct SeenNotifications {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenNotifications {
+    fn insert_if_unseen(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
+        if !self.set.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        while self.order.len() > MAX_SEEN_NOTIFICATIONS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
 struct OrgSyncInner {
     scope: WorkspaceScope,
     edge: Option<EdgeConfig>,
@@ -23,9 +57,12 @@ struct OrgSyncInner {
     auth: Mutex<Option<Auth>>,
     org_id: Mutex<Option<String>>,
     client: Mutex<Option<Arc<OrgClient>>>,
+    feed_lock: Mutex<()>,
     shares_tx: watch::Sender<Vec<ShareSummary>>,
+    shares_feed_tx: watch::Sender<SharesFeedSnapshot>,
     policies_tx: watch::Sender<OrgPolicies>,
     notifications: broadcast::Sender<OrgNotification>,
+    seen_notifications: Mutex<SeenNotifications>,
     comment_updates: broadcast::Sender<(String, zeron_proto::SessionComment)>,
     children: Mutex<HashMap<String, String>>,
     member_names: Mutex<HashMap<String, String>>,
@@ -66,7 +103,18 @@ impl OrgSync {
 
     pub fn new(scope: WorkspaceScope, edge: Option<EdgeConfig>, _device_id: String) -> Self {
         let initial_org = edge.as_ref().and_then(|e| e.org_id.clone());
+        let initial_state = if scope == WorkspaceScope::Local || edge.is_none() {
+            SubscriptionState::Ready
+        } else {
+            SubscriptionState::Loading
+        };
         let (shares_tx, _) = watch::channel(Vec::new());
+        let (shares_feed_tx, _) = watch::channel(SharesFeedSnapshot {
+            state: initial_state,
+            org_id: initial_org.clone(),
+            shares: Vec::new(),
+            error: None,
+        });
         let (policies_tx, _) = watch::channel(OrgPolicies::default());
         let (notifications, _) = broadcast::channel(64);
         let (comment_updates, _) = broadcast::channel(128);
@@ -78,9 +126,12 @@ impl OrgSync {
                 auth: Mutex::new(None),
                 org_id: Mutex::new(initial_org),
                 client: Mutex::new(None),
+                feed_lock: Mutex::new(()),
                 shares_tx,
+                shares_feed_tx,
                 policies_tx,
                 notifications,
+                seen_notifications: Mutex::new(SeenNotifications::default()),
                 comment_updates,
                 children: Mutex::new(HashMap::new()),
                 member_names: Mutex::new(HashMap::new()),
@@ -161,7 +212,8 @@ impl OrgSync {
             *lock(&self.inner.org_id) = active_org.clone();
 
             let Some(org_id) = active_org else {
-                self.replace_shares(Vec::new());
+                lock(&self.inner.seen_notifications).clear();
+                self.update_feed_with_shares(Vec::new(), SubscriptionState::Ready, None, None);
                 *lock(&self.inner.client) = None;
                 let Some(rx) = auth_rx.as_mut() else {
                     return;
@@ -176,6 +228,17 @@ impl OrgSync {
                 }
                 continue;
             };
+
+            let org_changed = self.shares_feed_snapshot().org_id.as_deref() != Some(org_id.as_str());
+            if org_changed {
+                lock(&self.inner.seen_notifications).clear();
+            }
+            self.set_feed_state(
+                SubscriptionState::Loading,
+                Some(org_id.clone()),
+                org_changed,
+                None,
+            );
 
             let url: Arc<dyn UrlProvider> = edge.room_url(format!("/org/{org_id}/ws"));
             let refresher: Option<OrgTokenRefresher> = auth.as_ref().map(|auth| {
@@ -214,9 +277,27 @@ impl OrgSync {
                         }
                     }
                     ev = events.recv() => match ev {
-                        Ok(OrgRoomEvent::Hello { policies, shares, .. }) => {
+                        Ok(OrgRoomEvent::Hello {
+                            org_id: hello_org_id,
+                            policies,
+                            shares,
+                            unread_notifications,
+                            ..
+                        }) => {
+                            let resolved_org = if hello_org_id.is_empty() {
+                                org_id.clone()
+                            } else {
+                                hello_org_id
+                            };
+                            *lock(&self.inner.org_id) = Some(resolved_org.clone());
                             self.inner.policies_tx.send_replace(policies);
-                            self.replace_shares(shares);
+                            self.update_feed_with_shares(
+                                shares,
+                                SubscriptionState::Ready,
+                                Some(resolved_org),
+                                None,
+                            );
+                            self.forward_notifications(unread_notifications);
                         }
                         Ok(OrgRoomEvent::PolicyUpdate(policies)) => {
                             self.inner.policies_tx.send_replace(policies);
@@ -228,16 +309,82 @@ impl OrgSync {
                             self.remove_share_cache(&chat_id);
                         }
                         Ok(OrgRoomEvent::Notification(notification)) => {
-                            let _ = self.inner.notifications.send(notification);
+                            self.forward_notifications(vec![notification]);
                         }
+                        Ok(OrgRoomEvent::Disconnected) => {
+                            self.set_feed_state(
+                                SubscriptionState::Disconnected,
+                                Some(org_id.clone()),
+                                false,
+                                Some("disconnected".into()),
+                            );
+                        }
+                        Ok(OrgRoomEvent::AuthRejected) => {
+                            let err = client
+                                .state()
+                                .1
+                                .or_else(|| Some("auth rejected".into()));
+                            self.set_feed_state(
+                                SubscriptionState::Failed,
+                                Some(org_id.clone()),
+                                true,
+                                err,
+                            );
+                        }
+                        Ok(OrgRoomEvent::StateChanged { state, error }) => match state {
+                            SubscriptionState::Loading => {
+                                self.set_feed_state(
+                                    SubscriptionState::Loading,
+                                    Some(org_id.clone()),
+                                    false,
+                                    None,
+                                );
+                            }
+                            SubscriptionState::Ready => {
+                                self.set_feed_state(
+                                    SubscriptionState::Ready,
+                                    Some(org_id.clone()),
+                                    false,
+                                    None,
+                                );
+                            }
+                            SubscriptionState::Disconnected => {
+                                self.set_feed_state(
+                                    SubscriptionState::Disconnected,
+                                    Some(org_id.clone()),
+                                    false,
+                                    error.or_else(|| Some("disconnected".into())),
+                                );
+                            }
+                            SubscriptionState::Failed => {
+                                self.set_feed_state(
+                                    SubscriptionState::Failed,
+                                    Some(org_id.clone()),
+                                    true,
+                                    error,
+                                );
+                            }
+                            SubscriptionState::Unknown => {
+                                self.set_feed_state(
+                                    SubscriptionState::Unknown,
+                                    Some(org_id.clone()),
+                                    false,
+                                    error,
+                                );
+                            }
+                        },
                         Ok(OrgRoomEvent::MemberRevoked { .. })
-                        | Ok(OrgRoomEvent::Connected)
-                        | Ok(OrgRoomEvent::Disconnected)
-                        | Ok(OrgRoomEvent::AuthRejected) => {}
+                        | Ok(OrgRoomEvent::Connected) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let mut refreshed = client.shares();
-                            sort_shares(&mut refreshed);
-                            self.replace_shares(refreshed);
+                            let (state, error) = client.state();
+                            let clear = state == SubscriptionState::Failed;
+                            let shares = if clear { Vec::new() } else { client.shares() };
+                            self.update_feed_with_shares(
+                                shares,
+                                state,
+                                Some(org_id.clone()),
+                                error,
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -256,6 +403,14 @@ impl OrgSync {
             task.abort();
         }
         *lock(&self.inner.client) = None;
+        if !self.inner.shutdown.is_cancelled() && self.inner.scope != WorkspaceScope::Local {
+            self.set_feed_state(
+                SubscriptionState::Disconnected,
+                self.active_org_id(),
+                false,
+                Some("disconnected".into()),
+            );
+        }
     }
 
     pub fn shutdown(&self) {
@@ -269,6 +424,14 @@ impl OrgSync {
 
     pub fn shares_snapshot(&self) -> Vec<ShareSummary> {
         self.inner.shares_tx.borrow().clone()
+    }
+
+    pub fn watch_shares_feed(&self) -> watch::Receiver<SharesFeedSnapshot> {
+        self.inner.shares_feed_tx.subscribe()
+    }
+
+    pub fn shares_feed_snapshot(&self) -> SharesFeedSnapshot {
+        self.inner.shares_feed_tx.borrow().clone()
     }
 
     pub fn watch_policies(&self) -> watch::Receiver<OrgPolicies> {
@@ -290,7 +453,12 @@ impl OrgSync {
     }
 
     pub fn seed_shares_for_test(&self, shares: Vec<ShareSummary>) {
-        self.replace_shares(shares);
+        self.update_feed_with_shares(
+            shares,
+            SubscriptionState::Ready,
+            self.active_org_id(),
+            None,
+        );
     }
 
     pub fn share_for(&self, chat_id: &str) -> Option<ShareSummary> {
@@ -863,18 +1031,106 @@ impl OrgSync {
             .ok_or_else(|| EngineError::Other("no active organization".into()))
     }
 
+    fn forward_notifications(&self, notifications: Vec<OrgNotification>) {
+        if notifications.is_empty() {
+            return;
+        }
+        let unseen: Vec<OrgNotification> = {
+            let mut seen = lock(&self.inner.seen_notifications);
+            notifications
+                .into_iter()
+                .filter(|n| seen.insert_if_unseen(&n.id))
+                .collect()
+        };
+        for notification in unseen {
+            let _ = self.inner.notifications.send(notification);
+        }
+    }
+
+    fn update_feed_with_shares(
+        &self,
+        mut shares: Vec<ShareSummary>,
+        state: SubscriptionState,
+        org_id: Option<String>,
+        error: Option<String>,
+    ) {
+        let uid = self.current_user_id();
+        for share in &mut shares {
+            normalize_share(share, uid.as_deref());
+        }
+        sort_shares(&mut shares);
+        let _guard = lock(&self.inner.feed_lock);
+        self.inner.shares_tx.send_replace(shares.clone());
+        self.inner.shares_feed_tx.send_if_modified(|feed| {
+            let next = SharesFeedSnapshot {
+                state,
+                org_id,
+                shares,
+                error,
+            };
+            if *feed == next {
+                false
+            } else {
+                *feed = next;
+                true
+            }
+        });
+    }
+
+    fn set_feed_state(
+        &self,
+        state: SubscriptionState,
+        org_id: Option<String>,
+        clear_shares: bool,
+        error: Option<String>,
+    ) {
+        let _guard = lock(&self.inner.feed_lock);
+        if clear_shares {
+            self.inner.shares_tx.send_replace(Vec::new());
+        }
+        self.inner.shares_feed_tx.send_if_modified(|feed| {
+            let next = SharesFeedSnapshot {
+                state,
+                org_id,
+                shares: if clear_shares {
+                    Vec::new()
+                } else {
+                    feed.shares.clone()
+                },
+                error,
+            };
+            if *feed == next {
+                false
+            } else {
+                *feed = next;
+                true
+            }
+        });
+    }
+
     fn replace_shares(&self, mut shares: Vec<ShareSummary>) {
         let uid = self.current_user_id();
         for share in &mut shares {
             normalize_share(share, uid.as_deref());
         }
         sort_shares(&mut shares);
-        self.inner.shares_tx.send_replace(shares);
+        let _guard = lock(&self.inner.feed_lock);
+        self.inner.shares_tx.send_replace(shares.clone());
+        self.inner.shares_feed_tx.send_if_modified(|feed| {
+            if feed.shares == shares {
+                false
+            } else {
+                feed.shares = shares;
+                true
+            }
+        });
     }
 
     fn upsert_share_cache(&self, mut share: ShareSummary) {
         let uid = self.current_user_id();
         normalize_share(&mut share, uid.as_deref());
+        let _guard = lock(&self.inner.feed_lock);
+        let mut updated = Vec::new();
         self.inner.shares_tx.send_modify(|shares| {
             if let Some(pos) = shares.iter().position(|s| s.chat_id == share.chat_id) {
                 shares[pos] = share;
@@ -882,12 +1138,32 @@ impl OrgSync {
                 shares.push(share);
             }
             sort_shares(shares);
+            updated = shares.clone();
+        });
+        self.inner.shares_feed_tx.send_if_modified(|feed| {
+            if feed.shares == updated {
+                false
+            } else {
+                feed.shares = updated;
+                true
+            }
         });
     }
 
     fn remove_share_cache(&self, chat_id: &str) {
+        let _guard = lock(&self.inner.feed_lock);
+        let mut updated = Vec::new();
         self.inner.shares_tx.send_modify(|shares| {
             shares.retain(|s| s.chat_id != chat_id);
+            updated = shares.clone();
+        });
+        self.inner.shares_feed_tx.send_if_modified(|feed| {
+            if feed.shares == updated {
+                false
+            } else {
+                feed.shares = updated;
+                true
+            }
         });
     }
 
@@ -1274,6 +1550,250 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, EngineError::PermissionDenied(ref m) if m == "read_only"));
+
+        org_sync.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn org_sync_tracks_feed_states_and_dedups_hello_and_live_notifications() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let local = OrgSync::disabled();
+        assert_eq!(local.shares_feed_snapshot().state, SubscriptionState::Ready);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_srv = attempt.clone();
+        let send_live = Arc::new(tokio::sync::Notify::new());
+        let send_live_srv = send_live.clone();
+        let drop_conn1 = Arc::new(tokio::sync::Notify::new());
+        let drop_conn1_srv = drop_conn1.clone();
+        let revoke_conn2 = Arc::new(tokio::sync::Notify::new());
+        let revoke_conn2_srv = revoke_conn2.clone();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: hello with unreadNotifications [n1, n2] and share s1
+            let (stream1, _) = listener.accept().await.unwrap();
+            attempt_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            let s1 = test_share("chat-1", ShareRole::Viewer, false);
+            ws1.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "orgId": "org-1",
+                    "shares": [s1],
+                    "revocationEpoch": 1,
+                    "unreadNotifications": [
+                        {
+                            "id": "n1",
+                            "recipientUserId": "u1",
+                            "kind": "mention",
+                            "chatId": "chat-1",
+                            "actorUserId": "u2",
+                            "payload": { "bodyPreview": "one" },
+                            "createdAt": 100
+                        },
+                        {
+                            "id": "n2",
+                            "recipientUserId": "u1",
+                            "kind": "mention",
+                            "chatId": "chat-1",
+                            "actorUserId": "u2",
+                            "payload": { "bodyPreview": "two" },
+                            "createdAt": 200
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait to send live notifications: duplicate n2 + unseen n3
+            send_live_srv.notified().await;
+            for (id, body, ts) in [("n2", "two", 200), ("n3", "three", 300)] {
+                ws1.send(WsMessage::Text(
+                    serde_json::json!({
+                        "type": "notification",
+                        "notification": {
+                            "id": id,
+                            "recipientUserId": "u1",
+                            "kind": "mention",
+                            "chatId": "chat-1",
+                            "actorUserId": "u2",
+                            "payload": { "bodyPreview": body },
+                            "createdAt": ts
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+
+            // Drop connection 1 -> Disconnected preserving cached shares
+            drop_conn1_srv.notified().await;
+            drop(ws1);
+
+            // Connection 2: hello with unreadNotifications [n2, n3, n4], then 4403 close -> Failed
+            let (stream2, _) = listener.accept().await.unwrap();
+            attempt_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            let s1_re = test_share("chat-1", ShareRole::Viewer, false);
+            ws2.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "orgId": "org-1",
+                    "shares": [s1_re],
+                    "revocationEpoch": 2,
+                    "unreadNotifications": [
+                        {
+                            "id": "n2",
+                            "recipientUserId": "u1",
+                            "kind": "mention",
+                            "chatId": "chat-1",
+                            "actorUserId": "u2",
+                            "payload": { "bodyPreview": "two" },
+                            "createdAt": 200
+                        },
+                        {
+                            "id": "n3",
+                            "recipientUserId": "u1",
+                            "kind": "mention",
+                            "chatId": "chat-1",
+                            "actorUserId": "u2",
+                            "payload": { "bodyPreview": "three" },
+                            "createdAt": 300
+                        },
+                        {
+                            "id": "n4",
+                            "recipientUserId": "u1",
+                            "kind": "share_invited",
+                            "chatId": "chat-2",
+                            "actorUserId": "u2",
+                            "payload": { "title": "four" },
+                            "createdAt": 400
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            revoke_conn2_srv.notified().await;
+            ws2.close(Some(CloseFrame {
+                code: CloseCode::Library(4403),
+                reason: "membership_revoked".into(),
+            }))
+            .await
+            .unwrap();
+            let _ = ws2.next().await;
+        });
+
+        let edge = EdgeConfig::with_static_token(format!("http://{addr}"), "tok-1")
+            .with_device("dev-1")
+            .with_org(Some("org-1".into()));
+        let org_sync = OrgSync::new(WorkspaceScope::Synced, Some(edge.clone()), "dev-1".into());
+        assert_eq!(
+            org_sync.shares_feed_snapshot().state,
+            SubscriptionState::Loading
+        );
+
+        let mut feed_rx = org_sync.watch_shares_feed();
+        let mut notif_rx = org_sync.subscribe_notifications();
+        org_sync.start_with_edge(edge);
+
+        // Wait for Ready after Hello 1
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if feed_rx.borrow().state == SubscriptionState::Ready {
+                    break;
+                }
+                feed_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("Hello 1 transitions feed to Ready");
+        assert_eq!(feed_rx.borrow().shares.len(), 1);
+
+        // Expect n1 and n2
+        let mut received_ids = Vec::new();
+        for _ in 0..2 {
+            received_ids.push(notif_rx.recv().await.unwrap().id);
+        }
+        assert_eq!(received_ids, vec!["n1", "n2"]);
+
+        // Trigger live notifications [n2 (dup), n3 (new)]
+        send_live.notify_one();
+        let third = tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.id, "n3");
+
+        // Trigger drop -> Disconnected preserves cached share
+        drop_conn1.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if feed_rx.borrow().state == SubscriptionState::Disconnected {
+                    break;
+                }
+                feed_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("WS drop transitions feed to Disconnected");
+        {
+            let snap = feed_rx.borrow();
+            assert_eq!(snap.shares.len(), 1, "cached shares must stay during drop");
+            assert!(snap.error.is_some());
+        }
+
+        // Wait for reconnect Ready -> only n4 arrives (n2, n3 deduped)
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if feed_rx.borrow().state == SubscriptionState::Ready {
+                    break;
+                }
+                feed_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("Hello 2 restores Ready");
+        let fourth = tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fourth.id, "n4");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), notif_rx.recv())
+                .await
+                .is_err(),
+            "duplicate notifications must not be re-emitted"
+        );
+
+        // Trigger 4403 revocation -> Failed clears shares
+        revoke_conn2.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if feed_rx.borrow().state == SubscriptionState::Failed {
+                    break;
+                }
+                feed_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("4403 transitions feed to Failed");
+        {
+            let snap = feed_rx.borrow();
+            assert!(snap.shares.is_empty(), "Failed must clear shares");
+            assert!(snap.error.is_some());
+        }
 
         org_sync.shutdown();
         server.abort();

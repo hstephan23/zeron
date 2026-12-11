@@ -310,6 +310,17 @@ export class OrgRoom extends DurableObject<Env> {
       .map((r) => r.user_id as string);
   }
 
+  private listUnreadNotifications(userId: string, limit = 50): OrgNotification[] {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT * FROM org_notifications WHERE recipient_user_id = ? AND read_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        userId,
+        limit
+      )
+      .toArray() as unknown as NotificationRow[];
+    return rows.reverse().map(toNotification);
+  }
+
   private readPolicies(): OrgPolicies {
     const out: OrgPolicies = { ...DEFAULT_ORG_POLICIES };
     for (const row of this.ctx.storage.sql.exec("SELECT key, value_json FROM policies")) {
@@ -1035,7 +1046,8 @@ export class OrgRoom extends DurableObject<Env> {
           orgId,
           policies: this.readPolicies(),
           revocationEpoch: this.getRevocationEpoch(),
-          shares: this.listVisibleShares(userId, isAdmin, orgId)
+          shares: this.listVisibleShares(userId, isAdmin, orgId),
+          unreadNotifications: this.listUnreadNotifications(userId)
         })
       );
       return new Response(null, { status: 101, webSocket: pair[0] });

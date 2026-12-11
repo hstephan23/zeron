@@ -1,5 +1,6 @@
 --!strict
 
+local auth = require("@account/auth")
 local multiplayer = require("@account/multiplayer")
 local sessions = require("@account/sessions")
 local chat_store = require("@app/screens/chat/store")
@@ -25,6 +26,14 @@ local cloud_branch = ui.state("chat_fork_cloud_branch", "")
 local title_draft = ui.state("chat_fork_title", "")
 local busy = ui.state("chat_fork_busy", false)
 local error_msg = ui.state("chat_fork_error", nil :: string?)
+local request_seq = 0
+local open_org: string? = nil
+local open_signed_in = false
+
+local function current_org(): string?
+	local a = auth.account:peek() :: any
+	return if type(a) == "table" then a.organization_id else nil
+end
 
 local function trim(s: string?): string
 	if type(s) ~= "string" then
@@ -50,6 +59,8 @@ local function error_message(err: any): string
 		return locale.s("multiplayer.fork.error_invalid")
 	elseif s == "offline" then
 		return locale.s("multiplayer.error.offline")
+	elseif s == "stale" then
+		return locale.s("multiplayer.error.stale")
 	elseif s == "outdated" then
 		return locale.s("multiplayer.fork.error_outdated")
 	elseif string.find(s, " ", 1, true) then
@@ -86,6 +97,11 @@ function M.open_for(chat_id: string, msg_id: string?)
 		else ""
 	local default_repo = if share and share.github_repo and share.github_repo ~= "" then share.github_repo else ""
 
+	local acc: any = auth.account:peek()
+	request_seq += 1
+	open_org = if type(acc) == "table" then acc.organization_id else nil
+	open_signed_in = type(acc) == "table" and acc.state == "signed_in"
+
 	ui.batch(function()
 		source_chat_id:set(chat_id)
 		at_message_id:set(if msg_id and msg_id ~= "" then msg_id else nil)
@@ -104,6 +120,34 @@ function M.open_for(chat_id: string, msg_id: string?)
 end
 
 function M.Modal(): Node
+	ui.effect(function()
+		local acc = auth.account:get() :: auth.Account
+		if not open:peek() then
+			return
+		end
+		local cur_org = acc.organization_id
+		if cur_org ~= open_org or (open_signed_in and acc.state ~= "signed_in") then
+			request_seq += 1
+			open_org = nil
+			open_signed_in = false
+			ui.batch(function()
+				busy:set(false)
+				error_msg:set(nil)
+				open:set(false)
+			end)
+		end
+	end)
+
+	ui.effect(function()
+		if not open:get() then
+			request_seq += 1
+			open_org = nil
+			open_signed_in = false
+			if busy:peek() then
+				busy:set(false)
+			end
+		end
+	end)
 	local space_options = ui.computed(function(): { ds_select.Option }
 		local devs: { [string]: string } = {}
 		for _, d in sessions.devices:get() do
@@ -175,17 +219,33 @@ function M.Modal(): Node
 			target = target,
 			title = if title ~= "" then title else nil,
 		}
+		request_seq += 1
+		local seq = request_seq
+		local req_org = open_org
+		local req_src = src
+		local function is_current(): boolean
+			return seq == request_seq
+				and open:peek()
+				and current_org() == req_org
+				and source_chat_id:peek() == req_src
+		end
 		busy:set(true)
 		error_msg:set(nil)
 		multiplayer
 			.fork_chat(params)
 			:after(function(res: any)
+				if not is_current() then
+					return
+				end
 				busy:set(false)
 				open:set(false)
 				if type(res) == "table" and type(res.chat_id) == "string" and res.chat_id ~= "" then
 					route.open_session(res.chat_id)
 				end
 			end, function(err: any)
+				if not is_current() then
+					return
+				end
 				busy:set(false)
 				error_msg:set(error_message(err))
 			end)

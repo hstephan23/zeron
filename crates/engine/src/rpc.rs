@@ -3386,48 +3386,110 @@ fn is_stream_method(method: &str) -> bool {
     )
 }
 
+fn classify_comments_fetch_error(
+    err: &crate::EngineError,
+) -> (zeron_proto::SubscriptionState, String) {
+    let msg = err.to_string();
+    match err {
+        crate::EngineError::PermissionDenied(_)
+        | crate::EngineError::Token(zeron_rpc::TokenError::SignedOut) => {
+            (zeron_proto::SubscriptionState::Failed, msg)
+        }
+        crate::EngineError::Token(zeron_rpc::TokenError::TemporarilyUnavailable(_)) => {
+            (zeron_proto::SubscriptionState::Disconnected, msg)
+        }
+        _ => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("unauthorized")
+                || lower.contains("forbidden")
+                || lower.contains("not_found")
+                || lower.contains("not found")
+                || lower.contains("signed out")
+                || lower.contains("access denied")
+                || lower.contains("revoked")
+                || lower.contains("http 401")
+                || lower.contains("http 403")
+                || lower.contains("http 404")
+                || lower.contains("http 410")
+            {
+                (zeron_proto::SubscriptionState::Failed, msg)
+            } else {
+                (zeron_proto::SubscriptionState::Disconnected, msg)
+            }
+        }
+    }
+}
+
 fn chat_presence_stream(
     handle: std::sync::Arc<crate::ChatDocHandle>,
+    has_edge: bool,
 ) -> BoxStream<'static, serde_json::Value> {
+    fn build_snapshot(
+        handle: &crate::ChatDocHandle,
+        has_edge: bool,
+    ) -> zeron_proto::PresenceFeedSnapshot {
+        let (state, error) = if !has_edge {
+            (zeron_proto::SubscriptionState::Ready, None)
+        } else {
+            handle.chat2_connection_state()
+        };
+        zeron_proto::PresenceFeedSnapshot {
+            state,
+            chat_id: handle.chat_id().to_string(),
+            presence: handle.chat2_presence_snapshot(),
+            error,
+        }
+    }
+
     enum Step {
         Init,
         Live(Option<tokio::sync::broadcast::Receiver<zeron_sync::ChatEvent>>),
     }
     futures::stream::unfold(
-        (handle, Step::Init, Vec::<zeron_proto::PresenceMember>::new()),
-        |(handle, mut step, mut last)| async move {
+        (
+            handle,
+            Step::Init,
+            None::<zeron_proto::PresenceFeedSnapshot>,
+        ),
+        move |(handle, mut step, mut last)| async move {
             loop {
                 match step {
                     Step::Init => {
-                        let initial = handle.chat2_presence_snapshot();
-                        last = initial.clone();
                         let rx = handle.subscribe_chat2_events();
+                        let initial = build_snapshot(&handle, has_edge);
+                        last = Some(initial.clone());
                         step = Step::Live(rx);
                         let val = serde_json::to_value(&initial).ok()?;
                         return Some((val, (handle, step, last)));
                     }
                     Step::Live(None) => {
                         let rx = handle.wait_chat2_events().await;
-                        let current = handle.chat2_presence_snapshot();
+                        let current = build_snapshot(&handle, has_edge);
                         step = Step::Live(Some(rx));
-                        if current != last {
-                            last = current.clone();
+                        if last.as_ref() != Some(&current) {
+                            last = Some(current.clone());
                             let val = serde_json::to_value(&current).ok()?;
                             return Some((val, (handle, step, last)));
                         }
                     }
                     Step::Live(Some(mut rx)) => match rx.recv().await {
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let current = handle.chat2_presence_snapshot();
+                            let current = build_snapshot(&handle, has_edge);
                             step = Step::Live(Some(rx));
-                            if current != last {
-                                last = current.clone();
+                            if last.as_ref() != Some(&current) {
+                                last = Some(current.clone());
                                 let val = serde_json::to_value(&current).ok()?;
                                 return Some((val, (handle, step, last)));
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             step = Step::Live(None);
+                            let current = build_snapshot(&handle, has_edge);
+                            if last.as_ref() != Some(&current) {
+                                last = Some(current.clone());
+                                let val = serde_json::to_value(&current).ok()?;
+                                return Some((val, (handle, step, last)));
+                            }
                         }
                     },
                 }
@@ -3442,8 +3504,12 @@ fn chat_comments_stream(
     org_sync: crate::org_sync::OrgSync,
     initial_head: u64,
     initial_comments: Vec<zeron_proto::SessionComment>,
+    initial_state: zeron_proto::SubscriptionState,
+    initial_error: Option<String>,
+    initial_synced: bool,
 ) -> BoxStream<'static, serde_json::Value> {
     use std::collections::HashMap;
+    use zeron_proto::{CommentsFeedSnapshot, SubscriptionState};
     use zeron_sync::ChatEvent;
 
     fn sorted_comments(
@@ -3460,24 +3526,36 @@ fn chat_comments_stream(
         ws_events: Option<tokio::sync::broadcast::Receiver<ChatEvent>>,
         comments: HashMap<String, zeron_proto::SessionComment>,
         head_seq: u64,
-        last_emitted: Vec<zeron_proto::SessionComment>,
+        state: SubscriptionState,
+        error: Option<String>,
+        synced: bool,
+        ws_connected: bool,
+        last_emitted: Option<CommentsFeedSnapshot>,
         emitted_init: bool,
     }
 
     let mut comments = HashMap::new();
     let mut head_seq = initial_head;
     for comment in initial_comments {
-        head_seq = head_seq.max(comment.seq);
+        head_seq = head_seq.max(comment.watermark());
         comments.insert(comment.id.clone(), comment);
     }
     let (client_head, client_comments) = handle.chat2_comments_snapshot();
     head_seq = head_seq.max(client_head);
     for comment in client_comments {
-        head_seq = head_seq.max(comment.seq);
+        head_seq = head_seq.max(comment.watermark());
         comments.insert(comment.id.clone(), comment);
     }
 
     let ws_events = handle.subscribe_chat2_events();
+    let (conn_state, conn_err) = handle.chat2_connection_state();
+    let ws_connected = ws_events.is_some() && conn_state == SubscriptionState::Ready;
+    let (mut state, mut error, mut synced) = (initial_state, initial_error, initial_synced);
+    if ws_events.is_some() && conn_state == SubscriptionState::Failed {
+        state = SubscriptionState::Failed;
+        error = conn_err;
+        synced = false;
+    }
     let local_updates = org_sync.subscribe_comment_updates();
 
     futures::stream::unfold(
@@ -3487,17 +3565,27 @@ fn chat_comments_stream(
             ws_events,
             comments,
             head_seq,
-            last_emitted: Vec::new(),
+            state,
+            error,
+            synced,
+            ws_connected,
+            last_emitted: None,
             emitted_init: false,
         },
         |mut st| async move {
             loop {
                 if !st.emitted_init {
                     st.emitted_init = true;
-                    let snapshot = sorted_comments(&st.comments);
-                    st.last_emitted = snapshot.clone();
-                    if st.ws_events.is_some() {
-                        st.handle.chat2_request_comments(st.head_seq);
+                    let snapshot = CommentsFeedSnapshot {
+                        state: st.state,
+                        chat_id: st.handle.chat_id().to_string(),
+                        comments: sorted_comments(&st.comments),
+                        error: st.error.clone(),
+                    };
+                    st.last_emitted = Some(snapshot.clone());
+                    if st.ws_connected {
+                        st.handle
+                            .chat2_request_comments(if st.synced { st.head_seq } else { 0 });
                     }
                     let val = serde_json::to_value(&snapshot).ok()?;
                     return Some((val, st));
@@ -3528,38 +3616,86 @@ fn chat_comments_stream(
                 match wake {
                     Wake::Attached(rx) => {
                         st.ws_events = Some(rx);
-                        let seed: Vec<_> = st.comments.values().cloned().collect();
-                        st.handle.chat2_merge_comments(st.head_seq, seed);
-                        st.handle.chat2_request_comments(st.head_seq);
+                        if st.synced {
+                            let seed: Vec<_> = st.comments.values().cloned().collect();
+                            st.handle.chat2_merge_comments(st.head_seq, seed);
+                        }
+                        let (conn_state, conn_err) = st.handle.chat2_connection_state();
+                        if conn_state == SubscriptionState::Ready {
+                            st.ws_connected = true;
+                            st.handle
+                                .chat2_request_comments(if st.synced { st.head_seq } else { 0 });
+                        } else if conn_state == SubscriptionState::Failed {
+                            st.state = SubscriptionState::Failed;
+                            st.error = conn_err;
+                            st.synced = false;
+                        }
                         let (ch, client_comments) = st.handle.chat2_comments_snapshot();
                         st.head_seq = st.head_seq.max(ch);
                         for c in client_comments {
-                            st.head_seq = st.head_seq.max(c.seq);
+                            st.head_seq = st.head_seq.max(c.watermark());
                             st.comments.insert(c.id.clone(), c);
                         }
                     }
                     Wake::Ws(Ok(ChatEvent::CommentEvent { comment, .. })) => {
-                        st.head_seq = st.head_seq.max(comment.seq);
+                        st.head_seq = st.head_seq.max(comment.watermark());
                         st.comments.insert(comment.id.clone(), comment);
+                        if st.synced {
+                            st.state = SubscriptionState::Ready;
+                            st.error = None;
+                        }
                     }
                     Wake::Ws(Ok(ChatEvent::CommentsSync { head_seq, comments })) => {
                         st.head_seq = st.head_seq.max(head_seq);
                         for c in comments {
-                            st.head_seq = st.head_seq.max(c.seq);
+                            st.head_seq = st.head_seq.max(c.watermark());
                             st.comments.insert(c.id.clone(), c);
                         }
+                        st.synced = true;
+                        st.state = SubscriptionState::Ready;
+                        st.error = None;
                     }
                     Wake::Ws(Ok(ChatEvent::Connected)) => {
-                        st.handle.chat2_request_comments(st.head_seq);
+                        st.ws_connected = true;
+                        st.handle
+                            .chat2_request_comments(if st.synced { st.head_seq } else { 0 });
                         continue;
                     }
+                    Wake::Ws(Ok(ChatEvent::Disconnected)) => {
+                        if st.ws_connected {
+                            st.state = SubscriptionState::Disconnected;
+                            st.error = st
+                                .handle
+                                .chat2_connection_state()
+                                .1
+                                .or_else(|| Some("disconnected".into()));
+                        } else {
+                            continue;
+                        }
+                    }
+                    Wake::Ws(Ok(ChatEvent::StateChanged { state, error })) => match state {
+                        SubscriptionState::Failed => {
+                            st.state = SubscriptionState::Failed;
+                            st.error = error;
+                            st.synced = false;
+                        }
+                        SubscriptionState::Disconnected if st.ws_connected => {
+                            st.state = SubscriptionState::Disconnected;
+                            st.error = error.or_else(|| Some("disconnected".into()));
+                        }
+                        _ => continue,
+                    },
                     Wake::Ws(Ok(_)) => continue,
                     Wake::Ws(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                         let (ch, client_comments) = st.handle.chat2_comments_snapshot();
                         st.head_seq = st.head_seq.max(ch);
                         for c in client_comments {
-                            st.head_seq = st.head_seq.max(c.seq);
+                            st.head_seq = st.head_seq.max(c.watermark());
                             st.comments.insert(c.id.clone(), c);
+                        }
+                        if st.ws_connected {
+                            st.handle
+                                .chat2_request_comments(if st.synced { st.head_seq } else { 0 });
                         }
                     }
                     Wake::Ws(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
@@ -3570,8 +3706,11 @@ fn chat_comments_stream(
                         if chat_id != st.handle.chat_id() {
                             continue;
                         }
-                        st.head_seq = st.head_seq.max(comment.seq);
+                        st.head_seq = st.head_seq.max(comment.watermark());
                         st.comments.insert(comment.id.clone(), comment);
+                        st.synced = true;
+                        st.state = SubscriptionState::Ready;
+                        st.error = None;
                     }
                     Wake::Local(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                         continue;
@@ -3581,9 +3720,14 @@ fn chat_comments_stream(
                     }
                 }
 
-                let snapshot = sorted_comments(&st.comments);
-                if snapshot != st.last_emitted {
-                    st.last_emitted = snapshot.clone();
+                let snapshot = CommentsFeedSnapshot {
+                    state: st.state,
+                    chat_id: st.handle.chat_id().to_string(),
+                    comments: sorted_comments(&st.comments),
+                    error: st.error.clone(),
+                };
+                if st.last_emitted.as_ref() != Some(&snapshot) {
+                    st.last_emitted = Some(snapshot.clone());
                     let val = serde_json::to_value(&snapshot).ok()?;
                     return Some((val, st));
                 }
@@ -7080,7 +7224,9 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({ "text": text }))
             }
             methods::WATCH_SHARED_CHATS => {
-                Ok(RpcReply::Stream(watch_stream(self.org_sync.watch_shares())))
+                Ok(RpcReply::Stream(watch_stream(
+                    self.org_sync.watch_shares_feed(),
+                )))
             }
             methods::GET_CHAT_SHARE => {
                 let p: ChatParams = parse_params(params)?;
@@ -7241,7 +7387,10 @@ impl RpcService for EngineRpc {
             methods::WATCH_CHAT_PRESENCE => {
                 let p: ChatParams = parse_params(params)?;
                 let handle = self.doc_host.open(&p.chat_id).map_err(engine_rpc_error)?;
-                Ok(RpcReply::Stream(chat_presence_stream(handle)))
+                Ok(RpcReply::Stream(chat_presence_stream(
+                    handle,
+                    self.doc_host.edge_config().is_some(),
+                )))
             }
             methods::SET_CHAT_PRESENCE => {
                 #[derive(Deserialize)]
@@ -7259,19 +7408,41 @@ impl RpcService for EngineRpc {
                 let p: ChatParams = parse_params(params)?;
                 let handle = self.doc_host.open(&p.chat_id).map_err(engine_rpc_error)?;
                 let org_sync = self.org_sync.clone();
-                let (initial_head, initial_comments) =
-                    match org_sync.fetch_comments(&p.chat_id, 0).await {
-                        Ok((head_seq, comments)) => {
-                            handle.chat2_merge_comments(head_seq, comments.clone());
-                            (head_seq, comments)
+                let (initial_head, initial_comments, initial_state, initial_error, initial_synced) =
+                    if !org_sync.has_edge() {
+                        (
+                            0,
+                            Vec::new(),
+                            zeron_proto::SubscriptionState::Ready,
+                            None,
+                            true,
+                        )
+                    } else {
+                        match org_sync.fetch_comments(&p.chat_id, 0).await {
+                            Ok((head_seq, comments)) => {
+                                handle.chat2_merge_comments(head_seq, comments.clone());
+                                (
+                                    head_seq,
+                                    comments,
+                                    zeron_proto::SubscriptionState::Ready,
+                                    None,
+                                    true,
+                                )
+                            }
+                            Err(err) => {
+                                let (state, msg) = classify_comments_fetch_error(&err);
+                                (0, Vec::new(), state, Some(msg), false)
+                            }
                         }
-                        Err(_) => (0, Vec::new()),
                     };
                 Ok(RpcReply::Stream(chat_comments_stream(
                     handle,
                     org_sync,
                     initial_head,
                     initial_comments,
+                    initial_state,
+                    initial_error,
+                    initial_synced,
                 )))
             }
             methods::POST_CHAT_COMMENT => {
@@ -9398,6 +9569,7 @@ mod cold_open_tests {
                         let seq = (list.len() as u64) + 1;
                         let c = zeron_proto::SessionComment {
                             seq,
+                            rev_seq: None,
                             id: format!("c-{seq}"),
                             chat_id: "parent-chat".into(),
                             author_user_id: "u1".into(),
@@ -9495,7 +9667,9 @@ mod cold_open_tests {
             panic!("expected WatchSharedChats stream");
         };
         let snap = shares_stream.next().await.unwrap();
-        assert_eq!(snap.as_array().unwrap()[0]["chatId"], "parent-chat");
+        let shares_feed: zeron_proto::SharesFeedSnapshot = serde_json::from_value(snap).unwrap();
+        assert_eq!(shares_feed.state, zeron_proto::SubscriptionState::Ready);
+        assert_eq!(shares_feed.shares[0].chat_id, "parent-chat");
         drop(shares_stream);
 
         // WatchChatComments + Post/Edit/DeleteChatComment
@@ -9510,7 +9684,11 @@ mod cold_open_tests {
             panic!("expected WatchChatComments stream");
         };
         let init_comments = comment_stream.next().await.unwrap();
-        assert_eq!(init_comments.as_array().unwrap().len(), 0);
+        let init_snap: zeron_proto::CommentsFeedSnapshot =
+            serde_json::from_value(init_comments).unwrap();
+        assert_eq!(init_snap.state, zeron_proto::SubscriptionState::Ready);
+        assert_eq!(init_snap.chat_id, "parent-chat");
+        assert!(init_snap.comments.is_empty());
 
         let posted = rpc
             .handle(
@@ -9527,7 +9705,10 @@ mod cold_open_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stream_after_post.as_array().unwrap()[0]["body"], "hello world");
+        let post_snap: zeron_proto::CommentsFeedSnapshot =
+            serde_json::from_value(stream_after_post).unwrap();
+        assert_eq!(post_snap.state, zeron_proto::SubscriptionState::Ready);
+        assert_eq!(post_snap.comments[0].body, "hello world");
 
         let edited = rpc
             .handle(
@@ -9571,7 +9752,15 @@ mod cold_open_tests {
             panic!("expected WatchChatPresence stream");
         };
         let pres_init = pres_stream.next().await.unwrap();
-        assert!(pres_init.is_array());
+        let pres_snap: zeron_proto::PresenceFeedSnapshot =
+            serde_json::from_value(pres_init).unwrap();
+        assert_eq!(pres_snap.chat_id, "parent-chat");
+        assert!(pres_snap.presence.is_empty());
+        assert!(matches!(
+            pres_snap.state,
+            zeron_proto::SubscriptionState::Loading
+                | zeron_proto::SubscriptionState::Disconnected
+        ));
         drop(pres_stream);
 
         // CreateChat with parentChatId + RegisterDelegatedTask + ForkSideChat register children
@@ -10649,6 +10838,633 @@ mod m3_tests {
         assert!(cloud_res.chat.parent_chat_id.is_none());
         assert!(core.org_sync.share_for(&cloud_res.chat_id).is_none());
 
+        core.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_chat_comments_preserves_errors_and_converges_on_reconnect_via_rev_seq() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{self as wire, frame_type};
+
+        let http_status_mode = Arc::new(AtomicUsize::new(403)); // 403 -> 503
+        let ws_conn_count = Arc::new(AtomicUsize::new(0));
+        let seen_after_seqs: Arc<std::sync::Mutex<Vec<u64>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let send_live_edit = Arc::new(tokio::sync::Notify::new());
+        let drop_ws1 = Arc::new(tokio::sync::Notify::new());
+        let allow_ws2 = Arc::new(AtomicBool::new(false));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let http_mode_srv = http_status_mode.clone();
+        let ws_conn_srv = ws_conn_count.clone();
+        let seen_after_srv = seen_after_seqs.clone();
+        let send_live_edit_srv = send_live_edit.clone();
+        let drop_ws1_srv = drop_ws1.clone();
+        let allow_ws2_srv = allow_ws2.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http_mode_srv = http_mode_srv.clone();
+                let ws_conn_srv = ws_conn_srv.clone();
+                let seen_after_srv = seen_after_srv.clone();
+                let send_live_edit_srv = send_live_edit_srv.clone();
+                let drop_ws1_srv = drop_ws1_srv.clone();
+                let allow_ws2_srv = allow_ws2_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 1024];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let mode = http_mode_srv.load(Ordering::SeqCst);
+                        if !path.starts_with("/chat2/c-conv/ws") || mode == 403 {
+                            let _ = tokio_tungstenite::accept_hdr_async(
+                                stream,
+                                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                 _resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                    Err(tokio_tungstenite::tungstenite::handshake::server::Response::builder()
+                                        .status(tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN)
+                                        .body(Some("forbidden".into()))
+                                        .unwrap())
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                        let idx = ws_conn_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if idx >= 2 && !allow_ws2_srv.load(Ordering::SeqCst) {
+                            let _ = tokio_tungstenite::accept_hdr_async(
+                                stream,
+                                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                 _resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                    Err(tokio_tungstenite::tungstenite::handshake::server::Response::builder()
+                                        .status(tokio_tungstenite::tungstenite::http::StatusCode::BAD_GATEWAY)
+                                        .body(Some("down".into()))
+                                        .unwrap())
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                        let _hello = ws.next().await;
+                        ws.send(WsMessage::Binary(wire::encode(
+                            frame_type::STATE,
+                            &serde_json::json!({
+                                "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0, "checkpointSize": 0
+                            }),
+                            &[],
+                        )))
+                        .await
+                        .unwrap();
+
+                        let mut sent_c1 = false;
+                        let mut sent_edit = false;
+                        loop {
+                            tokio::select! {
+                                inbound = ws.next() => {
+                                    let Some(Ok(msg)) = inbound else {
+                                        break;
+                                    };
+                                    let WsMessage::Binary(bytes) = msg else {
+                                        continue;
+                                    };
+                                    let Some(frame) = wire::decode(&bytes) else {
+                                        continue;
+                                    };
+                                    if frame.kind == frame_type::ROWS_REQ {
+                                        let _ = ws
+                                            .send(WsMessage::Binary(wire::encode(
+                                                frame_type::ROWS_DONE,
+                                                &serde_json::json!({ "headSeq": 0 }),
+                                                &[],
+                                            )))
+                                            .await;
+                                        continue;
+                                    }
+                                    if frame.kind == frame_type::PROBE {
+                                        let _ = ws
+                                            .send(WsMessage::Binary(wire::encode(
+                                                frame_type::PROBE_OK,
+                                                &serde_json::json!({ "headSeq": 0 }),
+                                                &[],
+                                            )))
+                                            .await;
+                                        continue;
+                                    }
+                                    if frame.kind == frame_type::COMMENTS_SYNC {
+                                        let after = frame.header["afterSeq"].as_u64().unwrap_or(0);
+                                        seen_after_srv.lock().unwrap().push(after);
+                                        if after == 0 {
+                                            let c1 = zeron_proto::SessionComment {
+                                                seq: 1,
+                                                rev_seq: None,
+                                                id: "c1".into(),
+                                                chat_id: "c-conv".into(),
+                                                author_user_id: "u1".into(),
+                                                body: "initial".into(),
+                                                reply_to_message_id: None,
+                                                mentions: vec![],
+                                                created_at: 100,
+                                                edited_at: None,
+                                                deleted_at: None,
+                                            };
+                                            sent_c1 = true;
+                                            ws.send(WsMessage::Binary(wire::encode(
+                                                frame_type::COMMENTS_SYNC,
+                                                &serde_json::json!({ "headSeq": 1, "afterSeq": 0, "count": 1 }),
+                                                &serde_json::to_vec(&serde_json::json!({
+                                                    "comments": [c1],
+                                                    "headSeq": 1
+                                                }))
+                                                .unwrap(),
+                                            )))
+                                            .await
+                                            .unwrap();
+                                        } else {
+                                            let c1_deleted = zeron_proto::SessionComment {
+                                                seq: 1,
+                                                rev_seq: Some(3),
+                                                id: "c1".into(),
+                                                chat_id: "c-conv".into(),
+                                                author_user_id: "u1".into(),
+                                                body: String::new(),
+                                                reply_to_message_id: None,
+                                                mentions: vec![],
+                                                created_at: 100,
+                                                edited_at: Some(200),
+                                                deleted_at: Some(300),
+                                            };
+                                            let c2 = zeron_proto::SessionComment {
+                                                seq: 4,
+                                                rev_seq: None,
+                                                id: "c2".into(),
+                                                chat_id: "c-conv".into(),
+                                                author_user_id: "u2".into(),
+                                                body: "after reconnect".into(),
+                                                reply_to_message_id: None,
+                                                mentions: vec![],
+                                                created_at: 400,
+                                                edited_at: None,
+                                                deleted_at: None,
+                                            };
+                                            ws.send(WsMessage::Binary(wire::encode(
+                                                frame_type::COMMENTS_SYNC,
+                                                &serde_json::json!({ "headSeq": 4, "afterSeq": after, "count": 2 }),
+                                                &serde_json::to_vec(&serde_json::json!({
+                                                    "comments": [c1_deleted, c2],
+                                                    "headSeq": 4
+                                                }))
+                                                .unwrap(),
+                                            )))
+                                            .await
+                                            .unwrap();
+                                        }
+                                    }
+                                }
+                                _ = send_live_edit_srv.notified(), if sent_c1 && !sent_edit => {
+                                    let c1_edited = zeron_proto::SessionComment {
+                                        seq: 1,
+                                        rev_seq: Some(2),
+                                        id: "c1".into(),
+                                        chat_id: "c-conv".into(),
+                                        author_user_id: "u1".into(),
+                                        body: "edited-live".into(),
+                                        reply_to_message_id: None,
+                                        mentions: vec![],
+                                        created_at: 100,
+                                        edited_at: Some(200),
+                                        deleted_at: None,
+                                    };
+                                    sent_edit = true;
+                                    ws.send(WsMessage::Binary(wire::encode(
+                                        frame_type::COMMENT_EVENT,
+                                        &serde_json::json!({ "op": "edit", "seq": 1, "id": "c1" }),
+                                        &serde_json::to_vec(&serde_json::json!({
+                                            "op": "edit",
+                                            "comment": c1_edited
+                                        }))
+                                        .unwrap(),
+                                    )))
+                                    .await
+                                    .unwrap();
+                                }
+                                _ = drop_ws1_srv.notified(), if sent_edit => {
+                                    drop(ws);
+                                    return;
+                                }
+                            }
+                        }
+                        return;
+                    }
+
+                    // HTTP request
+                    let mut s = stream;
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let mode = http_mode_srv.load(Ordering::SeqCst);
+                    let (status, body) = if mode == 403 {
+                        ("403 Forbidden", r#"{"error":"forbidden"}"#)
+                    } else {
+                        ("500 Internal Server Error", r#"{"error":"unavailable"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::default_registry());
+        let edge = crate::EdgeConfig::with_static_token(format!("http://{addr}"), "tok-1")
+            .with_device("local-dev")
+            .with_org(Some("org-1".into()));
+        let core = crate::EngineCore::assemble(
+            root.path(),
+            registry,
+            HarnessId::Mock,
+            Some(edge),
+        )
+        .unwrap();
+        let local_dev = core.device_id.clone();
+        core.workspace
+            .create_chat("c-forbidden", None, Some(&local_dev), None, None)
+            .unwrap();
+        core.workspace.set_chat_room_gen("c-forbidden", 2).unwrap();
+        core.workspace
+            .create_chat("c-conv", None, Some(&local_dev), None, None)
+            .unwrap();
+        core.workspace.set_chat_room_gen("c-conv", 2).unwrap();
+        let rpc = core.rpc_service();
+
+        // 1. 403 error on initial fetch_comments -> Failed (never Ready!), preserving cached comment.
+        let forbidden_handle = core.doc_host.open("c-forbidden").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if forbidden_handle.subscribe_chat2_events().is_some()
+                    && forbidden_handle.chat2_connection_state().0
+                        == zeron_proto::SubscriptionState::Failed
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("c-forbidden chat2 attaches and hits 403");
+        forbidden_handle.chat2_merge_comments(
+            1,
+            vec![zeron_proto::SessionComment {
+                seq: 1,
+                rev_seq: None,
+                id: "c-cached".into(),
+                chat_id: "c-forbidden".into(),
+                author_user_id: "u1".into(),
+                body: "cached before 403".into(),
+                reply_to_message_id: None,
+                mentions: vec![],
+                created_at: 50,
+                edited_at: None,
+                deleted_at: None,
+            }],
+        );
+        let RpcReply::Stream(mut forbidden_stream) = rpc
+            .handle(
+                methods::WATCH_CHAT_COMMENTS,
+                serde_json::json!({ "chatId": "c-forbidden" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected WatchChatComments stream");
+        };
+        let forbidden_init: zeron_proto::CommentsFeedSnapshot =
+            serde_json::from_value(forbidden_stream.next().await.unwrap()).unwrap();
+        assert_eq!(forbidden_init.state, zeron_proto::SubscriptionState::Failed);
+        assert!(forbidden_init.error.is_some());
+        assert_eq!(forbidden_init.comments.len(), 1);
+        assert_eq!(forbidden_init.comments[0].id, "c-cached");
+        drop(forbidden_stream);
+        drop(forbidden_handle);
+
+        // 2. Switch to 500 -> initial fetch_comments fails as Disconnected (synced = false),
+        //    then WS connects (afterSeq=0) -> Ready -> live edit (revSeq=2) -> WS drop (Disconnected,
+        //    cache preserved) -> reconnect (afterSeq=2!) -> Ready with deleted c1 & new c2.
+        http_status_mode.store(500, Ordering::SeqCst);
+        let RpcReply::Stream(mut conv_stream) = rpc
+            .handle(
+                methods::WATCH_CHAT_COMMENTS,
+                serde_json::json!({ "chatId": "c-conv" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected WatchChatComments stream");
+        };
+        let s0: zeron_proto::CommentsFeedSnapshot =
+            serde_json::from_value(conv_stream.next().await.unwrap()).unwrap();
+        assert_eq!(s0.state, zeron_proto::SubscriptionState::Disconnected);
+        assert!(s0.error.is_some());
+        assert!(s0.comments.is_empty());
+
+        let s1: zeron_proto::CommentsFeedSnapshot = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(3), conv_stream.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s1.state, zeron_proto::SubscriptionState::Ready);
+        assert_eq!(s1.comments.len(), 1);
+        assert_eq!(s1.comments[0].body, "initial");
+        assert_eq!(*seen_after_seqs.lock().unwrap(), vec![0]);
+
+        send_live_edit.notify_one();
+        let s2: zeron_proto::CommentsFeedSnapshot = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(3), conv_stream.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s2.state, zeron_proto::SubscriptionState::Ready);
+        assert_eq!(s2.comments[0].body, "edited-live");
+        assert_eq!(s2.comments[0].rev_seq, Some(2));
+
+        drop_ws1.notify_one();
+        let s3: zeron_proto::CommentsFeedSnapshot = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(3), conv_stream.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s3.state, zeron_proto::SubscriptionState::Disconnected);
+        assert_eq!(s3.comments.len(), 1, "cached comment preserved while disconnected");
+        assert_eq!(s3.comments[0].body, "edited-live");
+
+        allow_ws2.store(true, Ordering::SeqCst);
+        let s4: zeron_proto::CommentsFeedSnapshot = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(3), conv_stream.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s4.state, zeron_proto::SubscriptionState::Ready);
+        assert_eq!(s4.comments.len(), 2);
+        assert_eq!(s4.comments[0].id, "c1");
+        assert_eq!(s4.comments[0].rev_seq, Some(3));
+        assert_eq!(s4.comments[0].deleted_at, Some(300));
+        assert_eq!(s4.comments[1].id, "c2");
+        assert_eq!(s4.comments[1].seq, 4);
+        assert_eq!(*seen_after_seqs.lock().unwrap(), vec![0, 2]);
+
+        drop(conv_stream);
+        core.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_chat_presence_streams_connection_states_and_presence_members() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use zeron_sync::chat_frames::{self as wire, frame_type};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_attempt = Arc::new(AtomicUsize::new(0));
+        let ws_attempt_srv = ws_attempt.clone();
+        let drop_ws1 = Arc::new(tokio::sync::Notify::new());
+        let drop_ws1_srv = drop_ws1.clone();
+        let revoke_ws2 = Arc::new(tokio::sync::Notify::new());
+        let revoke_ws2_srv = revoke_ws2.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_attempt_srv = ws_attempt_srv.clone();
+                let drop_ws1_srv = drop_ws1_srv.clone();
+                let revoke_ws2_srv = revoke_ws2_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 1024];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if !head.contains("Upgrade: websocket") && !head.contains("upgrade: websocket") {
+                        let mut s = stream;
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if !path.starts_with("/chat2/c-pres/ws") {
+                        let _ = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             _resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                Err(tokio_tungstenite::tungstenite::handshake::server::Response::builder()
+                                    .status(tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN)
+                                    .body(Some("forbidden".into()))
+                                    .unwrap())
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    let idx = ws_attempt_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let _hello = ws.next().await;
+                    ws.send(WsMessage::Binary(wire::encode(
+                        frame_type::STATE,
+                        &serde_json::json!({
+                            "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0, "checkpointSize": 0
+                        }),
+                        &[],
+                    )))
+                    .await
+                    .unwrap();
+                    if idx == 1 {
+                        ws.send(WsMessage::Binary(wire::encode(
+                            frame_type::PRESENCE,
+                            &serde_json::json!({
+                                "device": "peer-dev",
+                                "at": 1000,
+                                "userId": "u-peer",
+                                "state": "typing",
+                                "role": "driver"
+                            }),
+                            &[],
+                        )))
+                        .await
+                        .unwrap();
+                        loop {
+                            tokio::select! {
+                                inbound = ws.next() => {
+                                    let Some(Ok(WsMessage::Binary(bytes))) = inbound else {
+                                        break;
+                                    };
+                                    if let Some(frame) = wire::decode(&bytes) {
+                                        if frame.kind == frame_type::ROWS_REQ {
+                                            let _ = ws.send(WsMessage::Binary(wire::encode(
+                                                frame_type::ROWS_DONE,
+                                                &serde_json::json!({ "headSeq": 0 }),
+                                                &[],
+                                            ))).await;
+                                        } else if frame.kind == frame_type::PROBE {
+                                            let _ = ws.send(WsMessage::Binary(wire::encode(
+                                                frame_type::PROBE_OK,
+                                                &serde_json::json!({ "headSeq": 0 }),
+                                                &[],
+                                            ))).await;
+                                        }
+                                    }
+                                }
+                                _ = drop_ws1_srv.notified() => {
+                                    drop(ws);
+                                    return;
+                                }
+                            }
+                        }
+                    } else {
+                        loop {
+                            tokio::select! {
+                                inbound = ws.next() => {
+                                    let Some(Ok(WsMessage::Binary(bytes))) = inbound else {
+                                        break;
+                                    };
+                                    if let Some(frame) = wire::decode(&bytes) {
+                                        if frame.kind == frame_type::ROWS_REQ {
+                                            let _ = ws.send(WsMessage::Binary(wire::encode(
+                                                frame_type::ROWS_DONE,
+                                                &serde_json::json!({ "headSeq": 0 }),
+                                                &[],
+                                            ))).await;
+                                        } else if frame.kind == frame_type::PROBE {
+                                            let _ = ws.send(WsMessage::Binary(wire::encode(
+                                                frame_type::PROBE_OK,
+                                                &serde_json::json!({ "headSeq": 0 }),
+                                                &[],
+                                            ))).await;
+                                        }
+                                    }
+                                }
+                                _ = revoke_ws2_srv.notified() => {
+                                    let _ = ws.close(Some(CloseFrame {
+                                        code: CloseCode::Library(4403),
+                                        reason: "access_revoked".into(),
+                                    })).await;
+                                    let _ = ws.next().await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::default_registry());
+        let edge = crate::EdgeConfig::with_static_token(format!("http://{addr}"), "tok-1")
+            .with_device("local-dev")
+            .with_org(Some("org-1".into()));
+        let core = crate::EngineCore::assemble(root.path(), registry, HarnessId::Mock, Some(edge))
+            .unwrap();
+        let local_dev = core.device_id.clone();
+        core.workspace
+            .create_chat("c-pres", None, Some(&local_dev), None, None)
+            .unwrap();
+        core.workspace.set_chat_room_gen("c-pres", 2).unwrap();
+        let rpc = core.rpc_service();
+
+        let RpcReply::Stream(mut stream) = rpc
+            .handle(
+                methods::WATCH_CHAT_PRESENCE,
+                serde_json::json!({ "chatId": "c-pres" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected WatchChatPresence stream");
+        };
+
+        let mut saw_loading = false;
+        let mut saw_ready_peer = false;
+        let mut saw_disconnected = false;
+        let mut saw_failed = false;
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(val) = stream.next().await {
+                let snap: zeron_proto::PresenceFeedSnapshot =
+                    serde_json::from_value(val).unwrap();
+                assert_eq!(snap.chat_id, "c-pres");
+                match snap.state {
+                    zeron_proto::SubscriptionState::Loading => {
+                        saw_loading = true;
+                    }
+                    zeron_proto::SubscriptionState::Ready => {
+                        if !saw_ready_peer && !snap.presence.is_empty() {
+                            assert_eq!(snap.presence[0].user_id, "u-peer");
+                            assert_eq!(
+                                snap.presence[0].state,
+                                zeron_proto::PresenceState::Typing
+                            );
+                            saw_ready_peer = true;
+                            drop_ws1.notify_one();
+                        } else if saw_disconnected {
+                            revoke_ws2.notify_one();
+                        }
+                    }
+                    zeron_proto::SubscriptionState::Disconnected => {
+                        saw_disconnected = true;
+                    }
+                    zeron_proto::SubscriptionState::Failed => {
+                        assert!(snap.error.is_some());
+                        saw_failed = true;
+                        break;
+                    }
+                    zeron_proto::SubscriptionState::Unknown => {}
+                }
+            }
+        })
+        .await
+        .expect("WatchChatPresence observed Ready(peer) -> Disconnected -> Ready -> Failed");
+
+        assert!(saw_loading);
+        assert!(saw_ready_peer);
+        assert!(saw_disconnected);
+        assert!(saw_failed);
+
+        drop(stream);
         core.shutdown().await;
         server.abort();
     }

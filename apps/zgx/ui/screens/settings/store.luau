@@ -74,11 +74,24 @@ M.admin = ui.computed(function(): boolean
 end)
 
 local latest: { [string]: number } = {}
-local function ask(what: string): () -> boolean
+local org_gen = 0
+
+local function bump_latest(what: string)
 	latest[what] = (latest[what] or 0) + 1
+end
+
+local function ask(what: string): () -> boolean
+	bump_latest(what)
 	local mine = latest[what]
 	return function()
 		return latest[what] == mine
+	end
+end
+
+local function in_org_scope(target_org: string): () -> boolean
+	local my_gen = org_gen
+	return function(): boolean
+		return my_gen == org_gen and org_id() == target_org
 	end
 end
 
@@ -395,14 +408,22 @@ function M.rename_org(name: string, done: ((ok: boolean) -> ())?)
 	if not before then
 		return
 	end
+	local target_org = before.organization_id
+	local still_in_scope = in_org_scope(target_org)
 	local o = table.clone(before) :: any
 	o.name = name
 	M.org:set(o)
-	host.call("account.rename_org", { organization_id = before.organization_id, name = name }):after(function()
+	host.call("account.rename_org", { organization_id = target_org, name = name }):after(function()
+		if not still_in_scope() then
+			return
+		end
 		if done then
 			done(true)
 		end
 	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		M.org:set(before)
 		failed(ui.t("settings.store.couldnt_rename_org"), err)
 		if done then
@@ -426,9 +447,18 @@ function M.remove(id: string)
 	if not o or not at then
 		return
 	end
+	local target_org = o.organization_id
+	local still_in_scope = in_org_scope(target_org)
 	local member = M.members:peek()[at]
 	M.members:remove(at)
-	host.call("account.remove_member", { organization_id = o.organization_id, id = id }):after(function() end, function(err: any)
+	host.call("account.remove_member", { organization_id = target_org, id = id }):after(function()
+		if not still_in_scope() then
+			return
+		end
+	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		local now = M.members:peek()
 		M.members:insert(math.min(at, #now + 1), member)
 		local who = member.name or member.email
@@ -446,8 +476,17 @@ function M.set_role(id: string, role: string)
 	if before == role then
 		return
 	end
+	local target_org = o.organization_id
+	local still_in_scope = in_org_scope(target_org)
 	M.members:set_key({ at, "role" }, role)
-	host.call("account.set_role", { organization_id = o.organization_id, id = id, role = role }):after(function() end, function(err: any)
+	host.call("account.set_role", { organization_id = target_org, id = id, role = role }):after(function()
+		if not still_in_scope() then
+			return
+		end
+	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		local i = index_of(M.members:peek(), id)
 		if i then
 			M.members:set_key({ i, "role" }, before)
@@ -462,9 +501,18 @@ function M.revoke(id: string)
 	if not o or not at then
 		return
 	end
+	local target_org = o.organization_id
+	local still_in_scope = in_org_scope(target_org)
 	local invitation = M.invitations:peek()[at]
 	M.invitations:remove(at)
-	host.call("account.revoke_invite", { organization_id = o.organization_id, id = id }):after(function() end, function(err: any)
+	host.call("account.revoke_invite", { organization_id = target_org, id = id }):after(function()
+		if not still_in_scope() then
+			return
+		end
+	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		local now = M.invitations:peek()
 		M.invitations:insert(math.min(at, #now + 1), invitation)
 		failed(ui.t("settings.store.couldnt_revoke"), err)
@@ -477,11 +525,19 @@ function M.resend(id: string)
 	if not o or not at then
 		return
 	end
+	local target_org = o.organization_id
+	local still_in_scope = in_org_scope(target_org)
 	local email = M.invitations:peek()[at].email
-	host.call("account.resend_invite", { organization_id = o.organization_id, id = id }):after(function()
+	host.call("account.resend_invite", { organization_id = target_org, id = id }):after(function()
+		if not still_in_scope() then
+			return
+		end
 		toast.show { title = ui.t("settings.store.invitation_resent"):get(), body = if PrivateText.hidden:peek() then nil else email, tone = "success" }
 		M.load_invitations()
 	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		failed(ui.t("settings.store.couldnt_resend"), err)
 	end)
 end
@@ -492,10 +548,18 @@ function M.invite(emails: { string }, done: (invited: api.Invited?, word: string
 		done(nil, "failed")
 		return
 	end
-	api.invite(o.organization_id, emails):after(function(invited: api.Invited)
+	local target_org = o.organization_id
+	local still_in_scope = in_org_scope(target_org)
+	api.invite(target_org, emails):after(function(invited: api.Invited)
+		if not still_in_scope() then
+			return
+		end
 		M.load_invitations()
 		done(invited, nil)
 	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		done(nil, said(err))
 	end)
 end
@@ -560,6 +624,11 @@ function M.delete_account(confirm: string, done: (word: string?) -> (), signing_
 end
 
 local function clear_org_scope()
+	org_gen += 1
+	bump_latest("org")
+	bump_latest("members")
+	bump_latest("invitations")
+	bump_latest("policies")
 	ui.batch(function()
 		M.members:set({})
 		M.invitations:set({})
@@ -636,6 +705,7 @@ function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?)
 		end
 		return
 	end
+	local still_in_scope = in_org_scope(id)
 	local before = M.policies:peek()
 	if before then
 		local next = table.clone(before) :: any
@@ -645,11 +715,17 @@ function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?)
 		M.policies:set(next)
 	end
 	api.update_org_policies(id, patch):after(function(updated: any)
+		if not still_in_scope() then
+			return
+		end
 		M.policies:set(updated)
 		if done then
 			done(true)
 		end
 	end, function(err: any)
+		if not still_in_scope() then
+			return
+		end
 		M.policies:set(before)
 		failed(ui.t("settings.store.couldnt_save_policies"), err)
 		if done then
@@ -771,6 +847,10 @@ function M.cancel_delete()
 end
 
 function M.forget()
+	org_gen += 1
+	for _, key in { "me", "card", "orgs", "org", "members", "invitations", "pending_invitations", "policies", "switch_org" } do
+		bump_latest(key)
+	end
 	ui.batch(function()
 		M.me:set(nil)
 		M.card:set(nil)

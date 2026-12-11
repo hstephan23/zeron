@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use zeron_proto::{OrgNotification, OrgPolicies, ShareSummary};
+use zeron_proto::{OrgNotification, OrgPolicies, ShareSummary, SubscriptionState};
 
 use crate::types::{StaticUrl, SyncError, UrlProvider};
 
@@ -28,11 +28,16 @@ pub enum OrgRoomEvent {
     Connected,
     Disconnected,
     AuthRejected,
+    StateChanged {
+        state: SubscriptionState,
+        error: Option<String>,
+    },
     Hello {
         org_id: String,
         policies: OrgPolicies,
         shares: Vec<ShareSummary>,
         revocation_epoch: u64,
+        unread_notifications: Vec<OrgNotification>,
     },
     PolicyUpdate(OrgPolicies),
     ShareUpsert(ShareSummary),
@@ -58,6 +63,8 @@ enum OrgServerMsg {
         shares: Vec<ShareSummary>,
         #[serde(default, rename = "revocationEpoch")]
         revocation_epoch: u64,
+        #[serde(default, rename = "unreadNotifications")]
+        unread_notifications: Vec<OrgNotification>,
     },
     PolicyUpdate {
         policies: OrgPolicies,
@@ -90,6 +97,8 @@ struct Shared {
     revocation_epoch: u64,
     connected: bool,
     revoked: bool,
+    state: SubscriptionState,
+    last_error: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,9 +113,9 @@ enum DialOutcome {
 }
 
 enum SessionEnd {
-    Reconnect,
+    Reconnect(String),
     RefreshAuth,
-    Forbidden,
+    Forbidden(String),
     Stop,
 }
 
@@ -229,6 +238,11 @@ impl OrgClient {
         lock(&self.shared).revoked
     }
 
+    pub fn state(&self) -> (SubscriptionState, Option<String>) {
+        let shared = lock(&self.shared);
+        (shared.state, shared.last_error.clone())
+    }
+
     pub fn redial(&self) {
         let _ = self.redial.try_send(());
     }
@@ -261,6 +275,24 @@ struct Actor {
 }
 
 impl Actor {
+    fn set_state(&self, state: SubscriptionState, error: Option<String>) {
+        let changed = {
+            let mut shared = lock(&self.shared);
+            if shared.state == state && shared.last_error == error {
+                false
+            } else {
+                shared.state = state;
+                shared.last_error = error.clone();
+                true
+            }
+        };
+        if changed {
+            let _ = self
+                .events
+                .send(OrgRoomEvent::StateChanged { state, error });
+        }
+    }
+
     async fn run(mut self, mut ready: Option<oneshot::Sender<Result<(), SyncError>>>) {
         let mut wake = crate::wake::subscribe();
         let mut online = crate::wake::subscribe_online();
@@ -300,7 +332,6 @@ impl Actor {
                     ws
                 }
                 DialOutcome::Unauthorized(err) => {
-                    let _ = self.events.send(OrgRoomEvent::AuthRejected);
                     if !refreshed_for_401 && let Some(refresher) = &self.refresher {
                         refreshed_for_401 = true;
                         match refresher().await {
@@ -313,6 +344,8 @@ impl Actor {
                             }
                         }
                     }
+                    self.set_state(SubscriptionState::Failed, Some(err.to_string()));
+                    let _ = self.events.send(OrgRoomEvent::AuthRejected);
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(Err(err));
                         return;
@@ -329,6 +362,7 @@ impl Actor {
                 }
                 DialOutcome::Forbidden(err) => {
                     lock(&self.shared).revoked = true;
+                    self.set_state(SubscriptionState::Failed, Some(err.to_string()));
                     let _ = self.events.send(OrgRoomEvent::AuthRejected);
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(Err(err));
@@ -344,6 +378,7 @@ impl Actor {
                 }
                 DialOutcome::Retryable(err) => {
                     tracing::debug!(error = %err, backoff_ms = backoff.as_millis() as u64, "org room dial failed; retrying");
+                    self.set_state(SubscriptionState::Disconnected, Some(err.to_string()));
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(Err(err));
                         return;
@@ -363,15 +398,22 @@ impl Actor {
                 let mut shared = lock(&self.shared);
                 std::mem::replace(&mut shared.connected, false)
             };
-            if was_connected {
-                let _ = self.events.send(OrgRoomEvent::Disconnected);
-            }
 
             match end {
                 SessionEnd::Stop => return,
-                SessionEnd::Forbidden => {
+                SessionEnd::Forbidden(reason) => {
                     lock(&self.shared).revoked = true;
+                    let msg = if reason.is_empty() {
+                        "org room forbidden".to_string()
+                    } else {
+                        reason
+                    };
+                    self.set_state(SubscriptionState::Failed, Some(msg.clone()));
                     let _ = self.events.send(OrgRoomEvent::AuthRejected);
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Err(SyncError::Auth(msg)));
+                        return;
+                    }
                     match self.wait_backoff(&mut wake, &mut online, BACKOFF_CAP).await {
                         Waited::Shutdown => return,
                         Waited::Woke => backoff = BACKOFF_BASE,
@@ -379,14 +421,34 @@ impl Actor {
                     }
                 }
                 SessionEnd::RefreshAuth => {
-                    let _ = self.events.send(OrgRoomEvent::AuthRejected);
                     if let Some(refresher) = &self.refresher {
-                        if let Err(err) = refresher().await {
-                            tracing::warn!(error = %err, "org room token refresh failed after close");
-                        } else {
-                            backoff = BACKOFF_BASE;
-                            continue;
+                        match refresher().await {
+                            Ok(()) => {
+                                if was_connected {
+                                    let _ = self.events.send(OrgRoomEvent::Disconnected);
+                                }
+                                self.set_state(
+                                    SubscriptionState::Disconnected,
+                                    Some("reconnecting after auth refresh".into()),
+                                );
+                                backoff = BACKOFF_BASE;
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "org room token refresh failed after close");
+                                self.set_state(SubscriptionState::Failed, Some(err.to_string()));
+                            }
                         }
+                    } else {
+                        self.set_state(
+                            SubscriptionState::Failed,
+                            Some("org room unauthorized".into()),
+                        );
+                    }
+                    let _ = self.events.send(OrgRoomEvent::AuthRejected);
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Err(SyncError::Auth("org room unauthorized".into())));
+                        return;
                     }
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
                         Waited::Shutdown => return,
@@ -394,7 +456,15 @@ impl Actor {
                         Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
                     }
                 }
-                SessionEnd::Reconnect => {
+                SessionEnd::Reconnect(reason) => {
+                    if was_connected {
+                        let _ = self.events.send(OrgRoomEvent::Disconnected);
+                    }
+                    self.set_state(SubscriptionState::Disconnected, Some(reason.clone()));
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Err(SyncError::WebSocket(reason)));
+                        return;
+                    }
                     if was_connected && session_started.elapsed() >= STABLE_RESET {
                         backoff = BACKOFF_BASE;
                     }
@@ -429,15 +499,15 @@ impl Actor {
                 }
                 _ = crate::wake::until_resting() => {
                     let _ = sink.close().await;
-                    return SessionEnd::Reconnect;
+                    return SessionEnd::Reconnect("resting".into());
                 }
                 _ = self.redial_rx.recv() => {
                     let _ = sink.close().await;
-                    return SessionEnd::Reconnect;
+                    return SessionEnd::Reconnect("redial requested".into());
                 }
                 _ = wait_token_change(&mut self.token_changes) => {
                     let _ = sink.close().await;
-                    return SessionEnd::Reconnect;
+                    return SessionEnd::Reconnect("token changed".into());
                 }
                 _ = ping.tick() => {
                     let _writing = progress.writing();
@@ -447,7 +517,7 @@ impl Actor {
                             .await,
                         Ok(Ok(()))
                     ) {
-                        return SessionEnd::Reconnect;
+                        return SessionEnd::Reconnect("ping failed".into());
                     }
                     continue;
                 }
@@ -476,14 +546,25 @@ impl Actor {
                             || reason == "membership_revoked"
                             || reason == "org_deleted"
                         {
-                            return SessionEnd::Forbidden;
+                            let detail = if reason.is_empty() {
+                                format!("ws close {code}")
+                            } else {
+                                format!("ws close {code}: {reason}")
+                            };
+                            return SessionEnd::Forbidden(detail);
                         }
+                        let detail = if reason.is_empty() {
+                            format!("ws close {code}")
+                        } else {
+                            format!("ws close {code}: {reason}")
+                        };
+                        return SessionEnd::Reconnect(detail);
                     }
-                    return SessionEnd::Reconnect;
+                    return SessionEnd::Reconnect("ws closed".into());
                 }
                 Ok(Some(Ok(_))) => {}
                 Ok(None) | Ok(Some(Err(_))) | Err(_) => {
-                    return SessionEnd::Reconnect;
+                    return SessionEnd::Reconnect("disconnected".into());
                 }
             }
         }
@@ -503,8 +584,9 @@ impl Actor {
                 policies,
                 shares,
                 revocation_epoch,
+                unread_notifications,
             } => {
-                {
+                let state_changed = {
                     let mut shared = lock(&self.shared);
                     shared.org_id = org_id.clone();
                     shared.policies = policies.clone();
@@ -515,14 +597,26 @@ impl Actor {
                         shared.shares.insert(share.chat_id.clone(), share.clone());
                     }
                     shared.connected = true;
-                }
+                    let changed = shared.state != SubscriptionState::Ready
+                        || shared.last_error.is_some();
+                    shared.state = SubscriptionState::Ready;
+                    shared.last_error = None;
+                    changed
+                };
                 let _ = self.events.send(OrgRoomEvent::Hello {
                     org_id,
                     policies,
                     shares,
                     revocation_epoch,
+                    unread_notifications,
                 });
                 let _ = self.events.send(OrgRoomEvent::Connected);
+                if state_changed {
+                    let _ = self.events.send(OrgRoomEvent::StateChanged {
+                        state: SubscriptionState::Ready,
+                        error: None,
+                    });
+                }
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok(()));
                 }
@@ -937,6 +1031,130 @@ mod tests {
 
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.revocation_epoch(), 2);
+
+        client.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn org_client_tracks_subscription_state_and_hello_unread_notifications() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: transient 503 -> Disconnected
+            let (stream1, _) = listener.accept().await.unwrap();
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = accept_hdr_async(stream1, |_req: &Request, _resp: Response| {
+                Err(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Some("unavailable".into()))
+                    .unwrap())
+            })
+            .await;
+
+            // Attempt 2: accepts, sends hello with unreadNotifications, then drops TCP
+            let (stream2, _) = listener.accept().await.unwrap();
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            ws2.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "orgId": "org-1",
+                    "shares": [],
+                    "revocationEpoch": 1,
+                    "unreadNotifications": [{
+                        "id": "notif-unread-1",
+                        "recipientUserId": "u1",
+                        "kind": "mention",
+                        "chatId": "chat-1",
+                        "actorUserId": "u2",
+                        "payload": { "bodyPreview": "missed while offline" },
+                        "createdAt": 1234
+                    }]
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(ws2);
+
+            // Attempt 3: reconnects, sends hello, then closes with 4403 membership_revoked -> Failed
+            let (stream3, _) = listener.accept().await.unwrap();
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws3 = tokio_tungstenite::accept_async(stream3).await.unwrap();
+            ws3.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "orgId": "org-1",
+                    "shares": [],
+                    "revocationEpoch": 2
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ws3.close(Some(CloseFrame {
+                code: CloseCode::Library(4403),
+                reason: "membership_revoked".into(),
+            }))
+            .await
+            .unwrap();
+            let _ = ws3.next().await;
+        });
+
+        let client = OrgClient::spawn(
+            Arc::new(StaticUrl(format!("ws://{addr}/org/org-1/ws?device=d1"))),
+            None,
+            None,
+        );
+        assert_eq!(client.state().0, SubscriptionState::Loading);
+        let mut events = client.events();
+
+        let mut seen_states = Vec::new();
+        let mut seen_unread = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    OrgRoomEvent::Hello {
+                        unread_notifications,
+                        ..
+                    } => {
+                        seen_unread.extend(unread_notifications);
+                    }
+                    OrgRoomEvent::StateChanged { state, .. } => {
+                        seen_states.push(state);
+                        if state == SubscriptionState::Failed {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("observed Disconnected -> Ready -> Disconnected -> Ready -> Failed");
+
+        assert_eq!(
+            seen_states,
+            vec![
+                SubscriptionState::Disconnected,
+                SubscriptionState::Ready,
+                SubscriptionState::Disconnected,
+                SubscriptionState::Ready,
+                SubscriptionState::Failed,
+            ]
+        );
+        assert_eq!(seen_unread.len(), 1);
+        assert_eq!(seen_unread[0].id, "notif-unread-1");
+        assert!(client.revoked());
+        let (final_state, final_err) = client.state();
+        assert_eq!(final_state, SubscriptionState::Failed);
+        assert!(final_err.as_deref().is_some_and(|e| e.contains("4403")));
 
         client.shutdown().await;
         server.await.unwrap();

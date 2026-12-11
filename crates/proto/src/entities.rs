@@ -1807,10 +1807,55 @@ impl ShareSummary {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionState {
+    #[default]
+    Loading,
+    Ready,
+    Disconnected,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SharesFeedSnapshot {
+    pub state: SubscriptionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    pub shares: Vec<ShareSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PresenceFeedSnapshot {
+    pub state: SubscriptionState,
+    pub chat_id: String,
+    pub presence: Vec<PresenceMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CommentsFeedSnapshot {
+    pub state: SubscriptionState,
+    pub chat_id: String,
+    pub comments: Vec<SessionComment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SessionComment {
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev_seq: Option<u64>,
     pub id: String,
     pub chat_id: String,
     pub author_user_id: String,
@@ -1823,6 +1868,13 @@ pub struct SessionComment {
     pub edited_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+}
+
+impl SessionComment {
+    /// Returns the revision watermark (`rev_seq` for edits/deletes, falling back to `seq`).
+    pub fn watermark(&self) -> u64 {
+        self.rev_seq.unwrap_or(self.seq)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2631,6 +2683,7 @@ mod org_policy_tests {
 
         let comment = SessionComment {
             seq: 7,
+            rev_seq: None,
             id: "c-1".to_string(),
             chat_id: "chat-1".to_string(),
             author_user_id: "user-2".to_string(),
@@ -2641,11 +2694,104 @@ mod org_policy_tests {
             edited_at: None,
             deleted_at: None,
         };
+        assert_eq!(comment.watermark(), 7);
         let comment_json = serde_json::to_value(&comment).unwrap();
         assert_eq!(comment_json["replyToMessageId"], "msg-9");
         assert!(comment_json.get("editedAt").is_none());
+        assert!(comment_json.get("revSeq").is_none());
         let comment_decoded: SessionComment = serde_json::from_value(comment_json).unwrap();
         assert_eq!(comment_decoded, comment);
+
+        let edited_comment: SessionComment = serde_json::from_value(serde_json::json!({
+            "seq": 7,
+            "revSeq": 12,
+            "id": "c-1",
+            "chatId": "chat-1",
+            "authorUserId": "user-2",
+            "body": "edited body",
+            "mentions": [],
+            "createdAt": 1_700_000_001_000i64,
+            "editedAt": 1_700_000_009_000i64,
+        }))
+        .unwrap();
+        assert_eq!(edited_comment.rev_seq, Some(12));
+        assert_eq!(edited_comment.watermark(), 12);
+        let edited_json = serde_json::to_value(&edited_comment).unwrap();
+        assert_eq!(edited_json["revSeq"], 12);
+
+        // SubscriptionState & feed snapshot envelopes
+        assert_eq!(
+            serde_json::to_value(SubscriptionState::Loading).unwrap(),
+            serde_json::json!("loading")
+        );
+        assert_eq!(
+            serde_json::to_value(SubscriptionState::Ready).unwrap(),
+            serde_json::json!("ready")
+        );
+        assert_eq!(
+            serde_json::to_value(SubscriptionState::Disconnected).unwrap(),
+            serde_json::json!("disconnected")
+        );
+        assert_eq!(
+            serde_json::to_value(SubscriptionState::Failed).unwrap(),
+            serde_json::json!("failed")
+        );
+        assert_eq!(
+            serde_json::from_value::<SubscriptionState>(serde_json::json!("future_state")).unwrap(),
+            SubscriptionState::Unknown
+        );
+
+        let shares_feed = SharesFeedSnapshot {
+            state: SubscriptionState::Ready,
+            org_id: Some("org-1".into()),
+            shares: vec![share.clone()],
+            error: None,
+        };
+        let shares_feed_json = serde_json::to_value(&shares_feed).unwrap();
+        assert_eq!(shares_feed_json["state"], "ready");
+        assert_eq!(shares_feed_json["orgId"], "org-1");
+        assert!(shares_feed_json.get("error").is_none());
+        assert_eq!(
+            serde_json::from_value::<SharesFeedSnapshot>(shares_feed_json).unwrap(),
+            shares_feed
+        );
+        let partial_shares_feed: SharesFeedSnapshot =
+            serde_json::from_value(serde_json::json!({ "state": "disconnected", "error": "net" }))
+                .unwrap();
+        assert_eq!(partial_shares_feed.state, SubscriptionState::Disconnected);
+        assert_eq!(partial_shares_feed.org_id, None);
+        assert!(partial_shares_feed.shares.is_empty());
+        assert_eq!(partial_shares_feed.error.as_deref(), Some("net"));
+
+        let presence_feed = PresenceFeedSnapshot {
+            state: SubscriptionState::Loading,
+            chat_id: "chat-1".into(),
+            presence: Vec::new(),
+            error: None,
+        };
+        let presence_feed_json = serde_json::to_value(&presence_feed).unwrap();
+        assert_eq!(presence_feed_json["state"], "loading");
+        assert_eq!(presence_feed_json["chatId"], "chat-1");
+        assert_eq!(
+            serde_json::from_value::<PresenceFeedSnapshot>(presence_feed_json).unwrap(),
+            presence_feed
+        );
+
+        let comments_feed = CommentsFeedSnapshot {
+            state: SubscriptionState::Failed,
+            chat_id: "chat-1".into(),
+            comments: vec![edited_comment],
+            error: Some("forbidden".into()),
+        };
+        let comments_feed_json = serde_json::to_value(&comments_feed).unwrap();
+        assert_eq!(comments_feed_json["state"], "failed");
+        assert_eq!(comments_feed_json["chatId"], "chat-1");
+        assert_eq!(comments_feed_json["error"], "forbidden");
+        assert_eq!(comments_feed_json["comments"][0]["revSeq"], 12);
+        assert_eq!(
+            serde_json::from_value::<CommentsFeedSnapshot>(comments_feed_json).unwrap(),
+            comments_feed
+        );
 
         let presence = PresenceMember {
             user_id: "user-2".to_string(),

@@ -76,6 +76,7 @@ const STAGED_UPLOADS_META = "stagedUploads";
 const STAGED_UPLOAD_TTL_MS = 15 * 60_000;
 const MAX_STAGED_UPLOADS = 8;
 const ACL_STATE_META = "aclState";
+const COMMENT_REV_SEQ_META = "commentRevSeq";
 
 interface CachedAclState {
   orgId: string;
@@ -100,6 +101,7 @@ interface CallerAccess {
 
 interface CommentRow {
   seq: number;
+  rev_seq: number;
   id: string;
   chat_id: string;
   author_user_id: string;
@@ -131,6 +133,8 @@ interface SocketState {
   frozen?: boolean;
   isShared?: boolean;
   isOrgAdmin?: boolean;
+  presenceState?: PresenceState;
+  presenceAt?: number;
 }
 
 interface PushOutcome {
@@ -570,7 +574,7 @@ export class ChatRoom implements DurableObject {
     }
 
     if (url.pathname === "/stats" && request.method === "GET") {
-      this.sweepPresence();
+      const livePresence = this.collectLivePresence();
       return json({
         ...logStats(sql),
         ...(this.relayEnabled()
@@ -578,7 +582,7 @@ export class ChatRoom implements DurableObject {
           : {}),
         connectedSockets: this.ctx.getWebSockets().length,
         presence: Object.fromEntries(this.presence),
-        ...(this.presenceMembers.size > 0 ? { presenceMembers: [...this.presenceMembers.values()] } : {}),
+        ...(livePresence.length > 0 ? { presenceMembers: livePresence } : {}),
         pushOutcomes: this.mergedOutcomes(),
         lastBackupSeq: Number(getMeta(sql, "backupSeq") ?? "0")
       });
@@ -734,25 +738,34 @@ export class ChatRoom implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    if (this.presenceAnnounced.delete(ws)) {
-      const state = ws.deserializeAttachment() as SocketState | null;
-      if (state?.ready && state.device) {
-        const key = `${state.userId}:${state.device}`;
-        this.presenceMembers.delete(key);
-        const at = Date.now();
-        const role: ShareRole = state.role ?? "owner";
-        for (const socket of this.ctx.getWebSockets()) {
-          if (socket === ws) continue;
-          const peer = socket.deserializeAttachment() as SocketState | null;
-          if (!peer?.ready) continue;
-          send(socket, FRAME.presence, {
-            userId: state.userId,
-            device: state.device,
-            state: "left",
-            role,
-            at
-          });
-        }
+    const state = ws.deserializeAttachment() as SocketState | null;
+    const announcedInMemory = this.presenceAnnounced.delete(ws);
+    const hasPersistedPresence = Boolean(state?.presenceState && state.presenceState !== "left");
+    if (!announcedInMemory && !hasPersistedPresence) return;
+    if (state) {
+      delete state.presenceState;
+      delete state.presenceAt;
+      try {
+        ws.serializeAttachment(state);
+      } catch {
+      }
+    }
+    if (state?.ready && state.device) {
+      const key = `${state.userId}:${state.device}`;
+      this.presenceMembers.delete(key);
+      const at = Date.now();
+      const role: ShareRole = state.role ?? "owner";
+      for (const socket of this.ctx.getWebSockets()) {
+        if (socket === ws) continue;
+        const peer = socket.deserializeAttachment() as SocketState | null;
+        if (!peer?.ready) continue;
+        send(socket, FRAME.presence, {
+          userId: state.userId,
+          device: state.device,
+          state: "left",
+          role,
+          at
+        });
       }
     }
   }
@@ -810,6 +823,16 @@ export class ChatRoom implements DurableObject {
       },
       frontier
     );
+    const livePeers = this.collectLivePresence(ws);
+    for (const member of livePeers) {
+      send(ws, FRAME.presence, {
+        userId: member.userId,
+        device: member.deviceId,
+        state: member.state,
+        role: member.role,
+        at: member.updatedAt
+      });
+    }
   }
 
   private relayEnabled(): boolean {
@@ -1332,6 +1355,8 @@ export class ChatRoom implements DurableObject {
     if (presenceState === "left") {
       this.presenceMembers.delete(memberKey);
       this.presenceAnnounced.delete(ws);
+      delete state.presenceState;
+      delete state.presenceAt;
     } else {
       this.presenceMembers.set(memberKey, {
         userId: state.userId,
@@ -1341,7 +1366,10 @@ export class ChatRoom implements DurableObject {
         updatedAt: now
       });
       this.presenceAnnounced.add(ws);
+      state.presenceState = presenceState;
+      state.presenceAt = now;
     }
+    ws.serializeAttachment(state);
     this.sweepPresence();
 
     const broadcastHeader = {
@@ -1357,6 +1385,52 @@ export class ChatRoom implements DurableObject {
       if (!socketState?.ready) continue;
       send(socket, FRAME.presence, broadcastHeader, payload);
     }
+  }
+
+  private collectLivePresence(exclude?: WebSocket): PresenceMember[] {
+    this.sweepPresence();
+    const horizon = Date.now() - PRESENCE_TTL_MS;
+    const excludeState = exclude?.deserializeAttachment() as SocketState | null | undefined;
+    const excludeKey = excludeState?.device ? `${excludeState.userId}:${excludeState.device}` : undefined;
+    const byKey = new Map<string, PresenceMember>();
+
+    for (const [key, member] of this.presenceMembers) {
+      if (member.updatedAt < horizon) continue;
+      if (excludeKey && key === excludeKey) continue;
+      byKey.set(key, member);
+    }
+
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === exclude) continue;
+      const peer = socket.deserializeAttachment() as SocketState | null;
+      if (!peer?.ready || !peer.device || !peer.presenceState || peer.presenceState === "left") {
+        continue;
+      }
+      const at = peer.presenceAt;
+      if (typeof at !== "number" || !Number.isFinite(at) || at < horizon) continue;
+      const key = `${peer.userId}:${peer.device}`;
+      const member: PresenceMember = {
+        userId: peer.userId,
+        deviceId: peer.device,
+        state: peer.presenceState,
+        role: peer.role ?? "owner",
+        updatedAt: at
+      };
+      const existing = byKey.get(key);
+      if (!existing || member.updatedAt >= existing.updatedAt) {
+        byKey.set(key, member);
+      }
+      const memExisting = this.presenceMembers.get(key);
+      if (!memExisting || member.updatedAt >= memExisting.updatedAt) {
+        this.presenceMembers.set(key, member);
+        this.presenceAnnounced.add(socket);
+        if (!this.presence.has(peer.device)) {
+          this.presence.set(peer.device, at);
+        }
+      }
+    }
+
+    return [...byKey.values()];
   }
 
   private sweepPresence(): void {
@@ -1748,12 +1822,12 @@ export class ChatRoom implements DurableObject {
     const sql = this.ctx.storage.sql;
     const rows = sql
       .exec(
-        "SELECT * FROM comments WHERE seq > ? ORDER BY seq ASC",
+        "SELECT * FROM comments WHERE COALESCE(NULLIF(rev_seq, 0), seq) > ? ORDER BY seq ASC",
         afterSeq
       )
       .toArray() as unknown as CommentRow[];
     const headRow = sql
-      .exec("SELECT COALESCE(MAX(seq), 0) AS head FROM comments")
+      .exec("SELECT COALESCE(MAX(COALESCE(NULLIF(rev_seq, 0), seq)), 0) AS head FROM comments")
       .toArray()[0] as { head: number } | undefined;
     return {
       comments: rows.map(toSessionComment),
@@ -1792,19 +1866,23 @@ export class ChatRoom implements DurableObject {
     const id = `cmt_${crypto.randomUUID().replaceAll("-", "")}`;
     const now = Date.now();
     const mentionsJson = JSON.stringify(input.mentions);
-    const inserted = sql
-      .exec(
-        `INSERT INTO comments (id, chat_id, author_user_id, body, reply_to_message_id, mentions_json, created_at, edited_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL) RETURNING *`,
-        id,
-        chatId,
-        authorUserId,
-        input.body,
-        input.replyToMessageId,
-        mentionsJson,
-        now
-      )
-      .toArray()[0] as unknown as CommentRow;
+    const inserted = this.ctx.storage.transactionSync(() => {
+      const revSeq = nextCommentRevSeq(sql);
+      return sql
+        .exec(
+          `INSERT INTO comments (id, chat_id, author_user_id, body, reply_to_message_id, mentions_json, created_at, edited_at, deleted_at, rev_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?) RETURNING *`,
+          id,
+          chatId,
+          authorUserId,
+          input.body,
+          input.replyToMessageId,
+          mentionsJson,
+          now,
+          revSeq
+        )
+        .toArray()[0] as unknown as CommentRow;
+    });
     const comment = toSessionComment(inserted);
 
     this.broadcastCommentEvent("add", comment, input.clientId);
@@ -1833,10 +1911,12 @@ export class ChatRoom implements DurableObject {
   }
 
   private broadcastCommentEvent(op: "add" | "edit" | "delete", comment: SessionComment, clientId?: string): void {
+    const revSeq = comment.revSeq ?? comment.seq;
     const payload = textEncoder.encode(JSON.stringify({ op, comment }));
     const header: Record<string, unknown> = {
       op,
       seq: comment.seq,
+      revSeq,
       id: comment.id,
       ...(clientId ? { clientId } : {})
     };
@@ -1919,15 +1999,19 @@ export class ChatRoom implements DurableObject {
       mentionsJson = JSON.stringify(parsed.mentions);
     }
     const now = Date.now();
-    const updated = sql
-      .exec(
-        "UPDATE comments SET body = ?, mentions_json = ?, edited_at = ? WHERE id = ? RETURNING *",
-        body,
-        mentionsJson,
-        now,
-        commentId
-      )
-      .toArray()[0] as unknown as CommentRow;
+    const updated = this.ctx.storage.transactionSync(() => {
+      const revSeq = nextCommentRevSeq(sql);
+      return sql
+        .exec(
+          "UPDATE comments SET body = ?, mentions_json = ?, edited_at = ?, rev_seq = ? WHERE id = ? RETURNING *",
+          body,
+          mentionsJson,
+          now,
+          revSeq,
+          commentId
+        )
+        .toArray()[0] as unknown as CommentRow;
+    });
     const comment = toSessionComment(updated);
     this.broadcastCommentEvent("edit", comment);
     return json({ comment });
@@ -1952,13 +2036,17 @@ export class ChatRoom implements DurableObject {
       return json({ comment: toSessionComment(existing) });
     }
     const now = Date.now();
-    const updated = sql
-      .exec(
-        "UPDATE comments SET body = '', deleted_at = ? WHERE id = ? RETURNING *",
-        now,
-        commentId
-      )
-      .toArray()[0] as unknown as CommentRow;
+    const updated = this.ctx.storage.transactionSync(() => {
+      const revSeq = nextCommentRevSeq(sql);
+      return sql
+        .exec(
+          "UPDATE comments SET body = '', deleted_at = ?, rev_seq = ? WHERE id = ? RETURNING *",
+          now,
+          revSeq,
+          commentId
+        )
+        .toArray()[0] as unknown as CommentRow;
+    });
     const comment = toSessionComment(updated);
     this.broadcastCommentEvent("delete", comment);
     return json({ comment });
@@ -2610,9 +2698,25 @@ const ensureChatMultiplayer = (sql: SqlStorage): void => {
       mentions_json TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       edited_at INTEGER,
-      deleted_at INTEGER
+      deleted_at INTEGER,
+      rev_seq INTEGER NOT NULL DEFAULT 0
     )`
   );
+  const commentColumns = [...sql.exec("PRAGMA table_info(comments)")];
+  if (!commentColumns.some((col) => col.name === "rev_seq")) {
+    sql.exec("ALTER TABLE comments ADD COLUMN rev_seq INTEGER NOT NULL DEFAULT 0");
+  }
+  if (getMeta(sql, COMMENT_REV_SEQ_META) === undefined) {
+    const row = sql
+      .exec(
+        "SELECT COALESCE(MAX(seq), 0) AS max_seq, COALESCE(MAX(rev_seq), 0) AS max_rev_seq FROM comments"
+      )
+      .toArray()[0] as { max_seq: number; max_rev_seq: number } | undefined;
+    const baseline = Math.max(row?.max_seq ?? 0, row?.max_rev_seq ?? 0);
+    if (baseline > 0) {
+      setMeta(sql, COMMENT_REV_SEQ_META, String(baseline));
+    }
+  }
   sql.exec(
     `CREATE TABLE IF NOT EXISTS command_authors (
       command_id TEXT PRIMARY KEY,
@@ -2621,6 +2725,21 @@ const ensureChatMultiplayer = (sql: SqlStorage): void => {
       created_at INTEGER NOT NULL
     )`
   );
+};
+
+const nextCommentRevSeq = (sql: SqlStorage): number => {
+  const row = sql
+    .exec(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq, COALESCE(MAX(rev_seq), 0) AS max_rev_seq FROM comments"
+    )
+    .toArray()[0] as { max_seq: number; max_rev_seq: number } | undefined;
+  const storedRaw = Number(getMeta(sql, COMMENT_REV_SEQ_META) ?? "0");
+  const stored = Number.isFinite(storedRaw) && storedRaw > 0 ? storedRaw : 0;
+  const maxSeq = row?.max_seq ?? 0;
+  const maxRevSeq = row?.max_rev_seq ?? 0;
+  const next = Math.max(stored, maxSeq, maxRevSeq) + 1;
+  setMeta(sql, COMMENT_REV_SEQ_META, String(next));
+  return next;
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -2658,6 +2777,7 @@ const toSessionComment = (row: CommentRow): SessionComment => {
   }
   return {
     seq: row.seq,
+    revSeq: typeof row.rev_seq === "number" && row.rev_seq > 0 ? row.rev_seq : row.seq,
     id: row.id,
     chatId: row.chat_id,
     authorUserId: row.author_user_id,

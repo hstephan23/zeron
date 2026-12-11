@@ -4298,7 +4298,10 @@
       "title": "Shared",
       "untitled": "Untitled session",
       "frozen_pill": "Frozen",
-      "empty_filter": "No shared sessions match this filter"
+      "empty_filter": "No shared sessions match this filter",
+      "loading": "Loading shared sessions…",
+      "disconnected_notice": "Shared feed disconnected",
+      "failed_notice": "Couldn't load shared sessions"
     },
     "filter": {
       "all": "All",
@@ -4334,7 +4337,11 @@
       "edit": "Edit",
       "delete": "Delete",
       "save": "Save",
-      "cancel": "Cancel"
+      "cancel": "Cancel",
+      "loading": "Loading team notes…",
+      "disconnected_banner": "Disconnected — showing cached team notes",
+      "failed_title": "Couldn't load team notes",
+      "failed_body": "Check your connection and try again."
     },
     "share": {
       "button": "Share",
@@ -4368,6 +4375,7 @@
       "forbidden": "You do not have permission to change this share",
       "frozen": "This shared session is frozen",
       "offline": "Unavailable while offline",
+      "stale": "Session or organization changed — please try again",
       "generic": "Could not update multiplayer state"
     },
     "author": {

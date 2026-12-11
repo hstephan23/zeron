@@ -4298,7 +4298,10 @@
       "title": "已共享",
       "untitled": "未命名会话",
       "frozen_pill": "已冻结",
-      "empty_filter": "没有符合此筛选条件的共享会话"
+      "empty_filter": "没有符合此筛选条件的共享会话",
+      "loading": "正在加载共享会话…",
+      "disconnected_notice": "共享列表已断开",
+      "failed_notice": "无法加载共享会话"
     },
     "filter": {
       "all": "全部",
@@ -4334,7 +4337,11 @@
       "edit": "编辑",
       "delete": "删除",
       "save": "保存",
-      "cancel": "取消"
+      "cancel": "取消",
+      "loading": "正在加载团队备注…",
+      "disconnected_banner": "连接已断开 — 正在显示已缓存的团队备注",
+      "failed_title": "无法加载团队备注",
+      "failed_body": "请检查连接，然后重试。"
     },
     "share": {
       "button": "共享",
@@ -4368,6 +4375,7 @@
       "forbidden": "您无权更改此共享设置",
       "frozen": "此共享会话已冻结",
       "offline": "离线时不可用",
+      "stale": "会话或组织已更改，请重试",
       "generic": "无法更新多人协作状态"
     },
     "author": {

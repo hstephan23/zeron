@@ -15,7 +15,19 @@ local locale = require("@ds/locale")
 local M = {}
 
 local POPOVER_W = ui.raw(340, "share settings popover width")
-local active_presence_chat: string? = nil
+local function auth_org_get(): string?
+	local a = auth.account:get() :: any
+	return if type(a) == "table" then a.organization_id else nil
+end
+
+local function auth_org_peek(): string?
+	local a = auth.account:peek() :: any
+	return if type(a) == "table" then a.organization_id else nil
+end
+
+type ActivePresence = { org_id: string?, chat_id: string }
+local active_presence: ActivePresence? = nil
+local prev_presence_state: string = "idle"
 
 local function current_chat_meta(chat_id: string?): { [string]: any }?
 	if not chat_id or chat_id == "" then
@@ -69,6 +81,8 @@ local function error_message(err: any): any
 		return locale.t("multiplayer.error.frozen")
 	elseif s == "offline" then
 		return locale.t("multiplayer.error.offline")
+	elseif s == "stale" then
+		return locale.t("multiplayer.error.stale")
 	end
 	return locale.t("multiplayer.error.generic")
 end
@@ -181,30 +195,55 @@ function M.View(): Node
 		end
 	end)
 
-	-- Broadcast viewing / left presence for shared sessions
+	-- Broadcast viewing / left presence scoped by (org_id, chat_id) and re-announce when ready
 	ui.effect(function()
 		local signed = auth.signed_in:get()
+		local org = auth_org_get()
 		local id = chat_id:get()
 		local s = if id then multiplayer.share_for(id) else nil
-		if active_presence_chat and active_presence_chat ~= id then
-			local prev = active_presence_chat
-			active_presence_chat = nil
-			if multiplayer.peek_share_for(prev) then
-				pcall(multiplayer.set_presence, prev, "left")
+		local p_state = multiplayer.presence_state:get()
+		local became_ready = prev_presence_state ~= "ready" and p_state == "ready"
+		prev_presence_state = p_state
+
+		if active_presence and (not signed or active_presence.org_id ~= org or active_presence.chat_id ~= id or not s) then
+			local prev = active_presence
+			active_presence = nil
+			if signed and prev.org_id == org and multiplayer.peek_share_for(prev.chat_id) then
+				pcall(multiplayer.set_presence, prev.chat_id, "left")
 			end
 		end
-		if signed and id and s and active_presence_chat ~= id then
-			active_presence_chat = id
-			pcall(multiplayer.set_presence, id, "viewing")
+
+		if signed and id and s then
+			local same_target = active_presence ~= nil and active_presence.org_id == org and active_presence.chat_id == id
+			if not same_target or became_ready then
+				active_presence = { org_id = org, chat_id = id }
+				pcall(multiplayer.set_presence, id, "viewing")
+			end
 		end
 	end)
 
 	ui.on_cleanup(function()
-		if active_presence_chat and multiplayer.peek_share_for(active_presence_chat) then
-			pcall(multiplayer.set_presence, active_presence_chat, "left")
-			active_presence_chat = nil
+		if active_presence and auth_org_peek() == active_presence.org_id and multiplayer.peek_share_for(active_presence.chat_id) then
+			pcall(multiplayer.set_presence, active_presence.chat_id, "left")
 		end
+		active_presence = nil
+		prev_presence_state = "idle"
 	end)
+
+	local prev_view_scope: string? = nil
+	ui.effect(function()
+		local scope = `{auth_org_get() or ""}:{chat_id:get() or ""}`
+		if prev_view_scope ~= nil and prev_view_scope ~= scope then
+			busy:set(false)
+			notice:set(nil)
+			popover_open:set(false)
+		end
+		prev_view_scope = scope
+	end)
+
+	local function same_scope(req_org: string?, req_chat: string): boolean
+		return auth_org_peek() == req_org and chat_id:peek() == req_chat
+	end
 
 	local function ensure_org_data()
 		if not settings_store.org:peek() then
@@ -244,13 +283,21 @@ function M.View(): Node
 		for k, v in patch do
 			payload[k] = v
 		end
+		local req_org = auth_org_peek()
+		local req_chat = id
 		busy:set(true)
 		notice:set(nil)
 		multiplayer
 			.update_share(payload)
 			:after(function()
+				if not same_scope(req_org, req_chat) then
+					return
+				end
 				busy:set(false)
 			end, function(err: any)
+				if not same_scope(req_org, req_chat) then
+					return
+				end
 				busy:set(false)
 				notice:set(error_message(err))
 			end)
@@ -384,8 +431,17 @@ function M.View(): Node
 						if next_role == "driver" and resolved_host_kind() == "local" and not local_drivers_now then
 							return
 						end
+						local req_org = auth_org_peek()
+						local req_chat = id
 						notice:set(nil)
-						multiplayer.add_member(id, member.user_id, next_role):after(function() end, function(err: any)
+						multiplayer.add_member(id, member.user_id, next_role):after(function()
+							if not same_scope(req_org, req_chat) then
+								return
+							end
+						end, function(err: any)
+							if not same_scope(req_org, req_chat) then
+								return
+							end
 							notice:set(error_message(err))
 						end)
 					end,
@@ -404,8 +460,17 @@ function M.View(): Node
 						if not id then
 							return
 						end
+						local req_org = auth_org_peek()
+						local req_chat = id
 						notice:set(nil)
-						multiplayer.remove_member(id, member.user_id):after(function() end, function(err: any)
+						multiplayer.remove_member(id, member.user_id):after(function()
+							if not same_scope(req_org, req_chat) then
+								return
+							end
+						end, function(err: any)
+							if not same_scope(req_org, req_chat) then
+								return
+							end
 							notice:set(error_message(err))
 						end)
 					end,
@@ -429,8 +494,17 @@ function M.View(): Node
 					run_update({ org_role = "none", members = { { user_id = uid, role = role } } })
 					return
 				end
+				local req_org = auth_org_peek()
+				local req_chat = id
 				notice:set(nil)
-				multiplayer.add_member(id, uid, role):after(function() end, function(err: any)
+				multiplayer.add_member(id, uid, role):after(function()
+					if not same_scope(req_org, req_chat) then
+						return
+					end
+				end, function(err: any)
+					if not same_scope(req_org, req_chat) then
+						return
+					end
 					notice:set(error_message(err))
 				end)
 			end
@@ -639,12 +713,20 @@ function M.View(): Node
 					if not id then
 						return
 					end
+					local req_org = auth_org_peek()
+					local req_chat = id
 					notice:set(nil)
 					multiplayer
 						.unshare(id)
 						:after(function()
+							if not same_scope(req_org, req_chat) then
+								return
+							end
 							popover_open:set(false)
 						end, function(err: any)
+							if not same_scope(req_org, req_chat) then
+								return
+							end
 							notice:set(error_message(err))
 						end)
 				end,
