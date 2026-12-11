@@ -398,7 +398,7 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
     if (vault) return vault;
     const orgRouted = await handleOrgRoute(request, env, auth, url);
     if (orgRouted) return orgRouted;
-    const preview = previewRoute(request, env, auth);
+    const preview = await previewRoute(request, env, auth);
     if (preview) return preview;
     const parts = url.pathname.split("/").filter(Boolean);
     const id = /^[A-Za-z0-9_-]{1,128}$/;

@@ -20,7 +20,8 @@ pub use device_room::{
     CallerProof, CallerProofFn, DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig,
     LinkCache, LinkCacheConfig, NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken,
     TokenError, TokenSource, caller_proof_message, decode_device_frame, device_room_ws_url,
-    device_room_ws_url_for_org, encode_device_frame, is_liveness_probe,
+    device_room_ws_url_for_org, device_room_ws_url_for_org_chat, encode_device_frame,
+    is_liveness_probe,
 };
 pub use server::{
     IpcActivity, agent_service, serve_connection, serve_ws_listener, serve_ws_listener_scoped,
@@ -325,6 +326,7 @@ pub mod methods {
     pub const POST_CHAT_COMMENT: &str = "PostChatComment";
     pub const EDIT_CHAT_COMMENT: &str = "EditChatComment";
     pub const DELETE_CHAT_COMMENT: &str = "DeleteChatComment";
+    pub const FORK_CHAT: &str = "ForkChat";
 }
 
 pub fn local_only(method: &str) -> bool {

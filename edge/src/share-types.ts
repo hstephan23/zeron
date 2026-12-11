@@ -73,6 +73,7 @@ export interface ResolvedChatAccess {
   readonly ownerUserId: string;
   readonly hostDeviceId: string;
   readonly hostKind: HostKind;
+  readonly spaceId: string | null;
   readonly orgRole: OrgShareRole;
   readonly role: ShareRole;
   readonly frozen: boolean;
@@ -81,6 +82,26 @@ export interface ResolvedChatAccess {
   readonly ownerOnlyApprovals: boolean;
   readonly aclVersion: number;
   readonly members: readonly ShareMemberRecord[];
+}
+
+export interface SharedPeerGrant {
+  readonly userId: string;
+  readonly orgId: string;
+  readonly chatId: string;
+  readonly rootChatId: string;
+  readonly spaceId: string | null;
+  readonly role: "owner" | "driver";
+  readonly hostKind: HostKind;
+  readonly allowFileWrite: boolean;
+  readonly allowTerminal: boolean;
+  readonly ownerOnlyApprovals: boolean;
+}
+
+export interface CommandAuthorRecord {
+  readonly commandId: string;
+  readonly authorUserId: string;
+  readonly role: "owner" | "driver";
+  readonly createdAt: number;
 }
 
 export interface ChatAccessDetail {
@@ -129,3 +150,24 @@ export const isShareMemberRole = (value: unknown): value is ShareMemberRole =>
 
 export const isPresenceState = (value: unknown): value is PresenceState =>
   typeof value === "string" && PRESENCE_STATES.has(value as PresenceState);
+
+export const isSharedPeerGrant = (value: unknown): value is SharedPeerGrant => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.userId === "string" &&
+    v.userId.length > 0 &&
+    typeof v.orgId === "string" &&
+    v.orgId.length > 0 &&
+    typeof v.chatId === "string" &&
+    v.chatId.length > 0 &&
+    typeof v.rootChatId === "string" &&
+    v.rootChatId.length > 0 &&
+    (v.spaceId === null || typeof v.spaceId === "string") &&
+    (v.role === "owner" || v.role === "driver") &&
+    isHostKind(v.hostKind) &&
+    typeof v.allowFileWrite === "boolean" &&
+    typeof v.allowTerminal === "boolean" &&
+    typeof v.ownerOnlyApprovals === "boolean"
+  );
+};

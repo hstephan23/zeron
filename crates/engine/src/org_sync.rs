@@ -28,6 +28,8 @@ struct OrgSyncInner {
     notifications: broadcast::Sender<OrgNotification>,
     comment_updates: broadcast::Sender<(String, zeron_proto::SessionComment)>,
     children: Mutex<HashMap<String, String>>,
+    member_names: Mutex<HashMap<String, String>>,
+    members_fetched_at_ms: Mutex<Option<i64>>,
     disconnected: std::sync::atomic::AtomicBool,
     shutdown: CancellationToken,
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -81,6 +83,8 @@ impl OrgSync {
                 notifications,
                 comment_updates,
                 children: Mutex::new(HashMap::new()),
+                member_names: Mutex::new(HashMap::new()),
+                members_fetched_at_ms: Mutex::new(None),
                 disconnected: std::sync::atomic::AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
                 supervisor: Mutex::new(None),
@@ -654,10 +658,185 @@ impl OrgSync {
         Ok(comment)
     }
 
-    fn current_user_id(&self) -> Option<String> {
+    pub fn current_user_id(&self) -> Option<String> {
         lock(&self.inner.auth)
             .as_ref()
             .and_then(|auth| auth.user_id())
+    }
+
+    pub fn current_user_name(&self) -> Option<String> {
+        lock(&self.inner.auth).as_ref().and_then(|auth| {
+            auth.state().user().and_then(|u| {
+                u.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let email = u.email.trim();
+                        (!email.is_empty()).then(|| email.to_owned())
+                    })
+            })
+        })
+    }
+
+    pub fn has_edge(&self) -> bool {
+        self.inner.edge.is_some()
+    }
+
+    pub fn register_member_name(&self, user_id: &str, name: &str) {
+        let uid = user_id.trim();
+        let display = name.trim();
+        if !uid.is_empty() && !display.is_empty() {
+            lock(&self.inner.member_names).insert(uid.to_owned(), display.to_owned());
+        }
+    }
+
+    pub fn cached_member_name(&self, user_id: &str) -> Option<String> {
+        if self.current_user_id().as_deref() == Some(user_id)
+            && let Some(name) = self.current_user_name()
+        {
+            return Some(name);
+        }
+        lock(&self.inner.member_names).get(user_id).cloned()
+    }
+
+    pub async fn resolve_member_name(&self, user_id: &str) -> Option<String> {
+        if let Some(name) = self.cached_member_name(user_id) {
+            return Some(name);
+        }
+        if !self.has_edge() {
+            return None;
+        }
+        let Some(org_id) = self.active_org_id() else {
+            return None;
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let should_fetch = {
+            let mut last = lock(&self.inner.members_fetched_at_ms);
+            if last.is_some_and(|ts| now.saturating_sub(ts) < 30_000) {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        };
+        if should_fetch {
+            let path = format!("/auth/orgs/{org_id}/members");
+            if let Ok(res) = self.http_send(reqwest::Method::GET, &path, None).await
+                && res.status().is_success()
+                && let Ok(val) = res.json::<serde_json::Value>().await
+                && let Some(members) = val.get("members").and_then(|v| v.as_array())
+            {
+                let mut cache = lock(&self.inner.member_names);
+                for member in members {
+                    let uid = member
+                        .get("userId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let name = member
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            member
+                                .get("email")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let (Some(uid), Some(name)) = (uid, name) {
+                        cache.insert(uid.to_owned(), name.to_owned());
+                    }
+                }
+            }
+        }
+        self.cached_member_name(user_id)
+    }
+
+    pub async fn record_command_author(
+        &self,
+        chat_id: &str,
+        command_id: &str,
+    ) -> Result<zeron_proto::CommandAuthor, EngineError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Resp {
+            #[serde(default)]
+            author: Option<zeron_proto::CommandAuthor>,
+            #[serde(default)]
+            command_author: Option<zeron_proto::CommandAuthor>,
+        }
+        let path = format!("/chat2/{chat_id}/command-authors");
+        let res = self
+            .http_send(
+                reqwest::Method::POST,
+                &path,
+                Some(serde_json::json!({ "commandId": command_id })),
+            )
+            .await?;
+        if !res.status().is_success() {
+            return Err(http_status_to_engine_error(res).await);
+        }
+        let val: serde_json::Value = res.json().await.map_err(|e| {
+            EngineError::Other(format!(
+                "malformed command author response: {}",
+                describe_http_error(e)
+            ))
+        })?;
+        if val.get("commandId").is_some() {
+            serde_json::from_value(val)
+                .map_err(|e| EngineError::Other(format!("malformed command author: {e}")))
+        } else {
+            let resp: Resp = serde_json::from_value(val)
+                .map_err(|e| EngineError::Other(format!("malformed command author: {e}")))?;
+            resp.author
+                .or(resp.command_author)
+                .ok_or_else(|| EngineError::Other("missing command author record".into()))
+        }
+    }
+
+    pub async fn fetch_command_author(
+        &self,
+        chat_id: &str,
+        command_id: &str,
+    ) -> Result<Option<zeron_proto::CommandAuthor>, EngineError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Resp {
+            #[serde(default)]
+            author: Option<zeron_proto::CommandAuthor>,
+            #[serde(default)]
+            command_author: Option<zeron_proto::CommandAuthor>,
+        }
+        let path = format!("/chat2/{chat_id}/command-authors/{command_id}");
+        let res = self.http_send(reqwest::Method::GET, &path, None).await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            return Err(http_status_to_engine_error(res).await);
+        }
+        let val: serde_json::Value = res.json().await.map_err(|e| {
+            EngineError::Other(format!(
+                "malformed command author response: {}",
+                describe_http_error(e)
+            ))
+        })?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        if val.get("commandId").is_some() {
+            serde_json::from_value(val)
+                .map(Some)
+                .map_err(|e| EngineError::Other(format!("malformed command author: {e}")))
+        } else {
+            let resp: Resp = serde_json::from_value(val)
+                .map_err(|e| EngineError::Other(format!("malformed command author: {e}")))?;
+            Ok(resp.author.or(resp.command_author))
+        }
     }
 
     fn active_org_id(&self) -> Option<String> {

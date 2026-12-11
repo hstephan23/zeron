@@ -134,7 +134,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
     const orgRouted = await handleOrgRoute(request, env, auth, url);
     if (orgRouted) return orgRouted;
 
-    const preview = previewRoute(request, env, auth);
+    const preview = await previewRoute(request, env, auth);
     if (preview) return preview;
 
     if (parts[0] === "session" && parts[1] && ID_RE.test(parts[1]) && parts[2] === "ws") {

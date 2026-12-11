@@ -32,6 +32,7 @@ import {
   isPresenceState,
   isShareMemberRole,
   type AclSyncPayload,
+  type CommandAuthorRecord,
   type HostKind,
   type OrgShareRole,
   type PresenceMember,
@@ -54,6 +55,7 @@ const MAX_COMMENT_BYTES = 16 * 1024;
 const MAX_COMMENT_MENTIONS = 100;
 const COMMENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const USER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const COMMAND_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MAX_CHECKPOINT_BYTES = 32 * 1024 * 1024;
 export const MAX_CHECKPOINT_PART_BYTES = 8 * 1024 * 1024;
 export const MAX_STAGED_CHECKPOINT_BYTES = 256 * 1024 * 1024;
@@ -107,6 +109,13 @@ interface CommentRow {
   created_at: number;
   edited_at: number | null;
   deleted_at: number | null;
+}
+
+interface CommandAuthorRow {
+  command_id: string;
+  author_user_id: string;
+  role: string;
+  created_at: number;
 }
 
 interface SocketState {
@@ -269,6 +278,21 @@ export class ChatRoom implements DurableObject {
       const commentId = commentMatch[1]!;
       if (request.method === "PATCH") return this.handlePatchCommentHttp(request, commentId, access);
       if (request.method === "DELETE") return this.handleDeleteCommentHttp(request, commentId, access);
+    }
+
+    if (url.pathname === "/command-authors" && request.method === "POST") {
+      return this.handlePostCommandAuthorHttp(request, access);
+    }
+
+    const commandAuthorMatch = url.pathname.match(/^\/command-authors\/([^/]+)$/);
+    if (commandAuthorMatch && request.method === "GET") {
+      let commandId: string;
+      try {
+        commandId = decodeURIComponent(commandAuthorMatch[1]!);
+      } catch {
+        return json({ error: "not_found" }, 404);
+      }
+      return this.handleGetCommandAuthorHttp(commandId);
     }
 
     const readOnly = this.isAccessReadOnly(access);
@@ -638,11 +662,16 @@ export class ChatRoom implements DurableObject {
     if (
       frame &&
       readOnly &&
-      (frame.type === FRAME.push || RELAY_FRAME_TYPES.has(frame.type))
+      (frame.type === FRAME.push || frame.type === FRAME.driverCmd || RELAY_FRAME_TYPES.has(frame.type))
     ) {
       const batchId = typeof frame.header.batchId === "string" ? frame.header.batchId : undefined;
       send(ws, FRAME.error, {
-        code: "read_only",
+        code:
+          frame.type === FRAME.driverCmd
+            ? state.frozen
+              ? "session_frozen"
+              : "forbidden"
+            : "read_only",
         message: state.frozen ? "Session is frozen (read-only)." : "Viewers have read-only access.",
         ...(batchId ? { batchId } : {})
       });
@@ -677,6 +706,9 @@ export class ChatRoom implements DurableObject {
         return;
       case FRAME.commentsSync:
         this.handleCommentsSyncWs(ws, state, frame.header);
+        return;
+      case FRAME.driverCmd:
+        await this.handleDriverCmdWs(ws, state, frame.header, frame.payload);
         return;
       case FRAME.relay:
       case FRAME.announce:
@@ -1989,6 +2021,159 @@ export class ChatRoom implements DurableObject {
     );
   }
 
+  private recordCommandAuthor(
+    commandId: string,
+    authorUserId: string,
+    role: "owner" | "driver"
+  ): { ok: true; inserted: boolean; record: CommandAuthorRecord } | { ok: false; conflict: true } {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      const existing = sql
+        .exec(
+          "SELECT command_id, author_user_id, role, created_at FROM command_authors WHERE command_id = ?",
+          commandId
+        )
+        .toArray()[0] as unknown as CommandAuthorRow | undefined;
+      if (existing) {
+        if (existing.author_user_id !== authorUserId) {
+          return { ok: false as const, conflict: true as const };
+        }
+        return {
+          ok: true as const,
+          inserted: false,
+          record: {
+            commandId: existing.command_id,
+            authorUserId: existing.author_user_id,
+            role: existing.role === "driver" ? "driver" : "owner",
+            createdAt: existing.created_at
+          }
+        };
+      }
+      const createdAt = Date.now();
+      sql.exec(
+        "INSERT INTO command_authors (command_id, author_user_id, role, created_at) VALUES (?, ?, ?, ?)",
+        commandId,
+        authorUserId,
+        role,
+        createdAt
+      );
+      return {
+        ok: true as const,
+        inserted: true,
+        record: { commandId, authorUserId, role, createdAt }
+      };
+    });
+  }
+
+  private broadcastDriverCmd(record: CommandAuthorRecord): void {
+    const payload = textEncoder.encode(JSON.stringify(record));
+    const header: Record<string, unknown> = {
+      commandId: record.commandId,
+      authorUserId: record.authorUserId,
+      role: record.role,
+      createdAt: record.createdAt
+    };
+    for (const socket of this.ctx.getWebSockets()) {
+      const peer = socket.deserializeAttachment() as SocketState | null;
+      if (!peer?.ready) continue;
+      send(socket, FRAME.driverCmdBroadcast, header, payload);
+    }
+  }
+
+  private async handleDriverCmdWs(
+    ws: WebSocket,
+    state: SocketState,
+    header: Record<string, unknown>,
+    payload: Uint8Array
+  ): Promise<void> {
+    if (!state.ready) {
+      send(ws, FRAME.error, { code: "hello_first", message: "driverCmd before hello" });
+      return;
+    }
+    if (payload.byteLength > 4096) {
+      send(ws, FRAME.error, { code: "bad_command", message: "driverCmd payload too large" });
+      return;
+    }
+    let bodyObj: Record<string, unknown> = {};
+    if (payload.byteLength > 0) {
+      try {
+        const parsed = JSON.parse(textDecoder.decode(payload)) as unknown;
+        if (isPlainObject(parsed)) bodyObj = parsed;
+      } catch {
+        send(ws, FRAME.error, { code: "bad_command", message: "Malformed driverCmd JSON." });
+        return;
+      }
+    }
+    const merged = { ...bodyObj, ...header };
+    const commandId = merged.commandId;
+    if (typeof commandId !== "string" || !COMMAND_ID_RE.test(commandId)) {
+      send(ws, FRAME.error, { code: "bad_command", message: "Invalid commandId." });
+      return;
+    }
+    const role: "owner" | "driver" = state.role === "driver" ? "driver" : "owner";
+    const result = this.recordCommandAuthor(commandId, state.userId, role);
+    if (!result.ok) {
+      send(ws, FRAME.error, {
+        code: "forbidden",
+        message: "commandId already claimed by another user.",
+        commandId
+      });
+      return;
+    }
+    this.broadcastDriverCmd(result.record);
+  }
+
+  private async handlePostCommandAuthorHttp(request: Request, access: CallerAccess): Promise<Response> {
+    if (this.isAccessReadOnly(access)) {
+      return json(
+        {
+          error: access.frozen ? "session_frozen" : "forbidden",
+          message: access.frozen ? "Session is frozen (read-only)." : "Viewers have read-only access."
+        },
+        403
+      );
+    }
+    const rawText = await request.text();
+    if (rawText.length > 4096) return json({ error: "too_large" }, 413);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(rawText);
+    } catch {
+      return json({ error: "invalid" }, 400);
+    }
+    if (!isPlainObject(raw) || typeof raw.commandId !== "string" || !COMMAND_ID_RE.test(raw.commandId)) {
+      return json({ error: "invalid", message: "Invalid commandId." }, 400);
+    }
+    const callerUserId = request.headers.get(AUTH_USER_HEADER)!;
+    const role: "owner" | "driver" = access.role === "driver" ? "driver" : "owner";
+    const result = this.recordCommandAuthor(raw.commandId, callerUserId, role);
+    if (!result.ok) {
+      return json({ error: "conflict", message: "commandId already claimed by another user." }, 409);
+    }
+    if (result.inserted) {
+      this.broadcastDriverCmd(result.record);
+    }
+    return json(result.record);
+  }
+
+  private handleGetCommandAuthorHttp(commandId: string): Response {
+    if (!COMMAND_ID_RE.test(commandId)) return json({ error: "not_found" }, 404);
+    const row = this.ctx.storage.sql
+      .exec(
+        "SELECT command_id, author_user_id, role, created_at FROM command_authors WHERE command_id = ?",
+        commandId
+      )
+      .toArray()[0] as unknown as CommandAuthorRow | undefined;
+    if (!row) return json({ error: "not_found" }, 404);
+    const record: CommandAuthorRecord = {
+      commandId: row.command_id,
+      authorUserId: row.author_user_id,
+      role: row.role === "driver" ? "driver" : "owner",
+      createdAt: row.created_at
+    };
+    return json(record);
+  }
+
   private admitQuota(device: string, bytes: number): boolean {
     const now = Date.now();
     const key = device === "" ? "(unknown)" : device;
@@ -2426,6 +2611,14 @@ const ensureChatMultiplayer = (sql: SqlStorage): void => {
       created_at INTEGER NOT NULL,
       edited_at INTEGER,
       deleted_at INTEGER
+    )`
+  );
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS command_authors (
+      command_id TEXT PRIMARY KEY,
+      author_user_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      created_at INTEGER NOT NULL
     )`
   );
 };

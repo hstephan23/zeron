@@ -313,9 +313,22 @@ fn map_rpc_error(error: &str) -> String {
         "forbidden".to_string()
     } else if lower.contains("not_found") || lower.contains("not found") {
         "not_found".to_string()
+    } else if lower.contains("invalid") {
+        "invalid".to_string()
     } else {
         outcome.to_string()
     }
+}
+
+fn map_fork_error(error: &str) -> String {
+    let mapped = map_rpc_error(error);
+    if mapped == "failed" {
+        let trimmed = error.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    mapped
 }
 
 fn end_state(why: &str) -> &'static str {
@@ -788,6 +801,71 @@ fn build_update_share_params(args: &Value, cached: Option<&ShareSummary>) -> Res
     Ok(Json::Object(map))
 }
 
+fn build_fork_chat_params(args: &Value) -> Result<Json, String> {
+    let source_chat_id = str_field(args, "source_chat_id", "sourceChatId")
+        .or_else(|| str_field(args, "chat_id", "chatId"))
+        .ok_or_else(|| "invalid".to_string())?;
+    let at_message_id = str_field(args, "at_message_id", "atMessageId");
+    let title = str_field(args, "title", "title");
+    let target_val = args.field("target").ok_or_else(|| "invalid".to_string())?;
+    let target_kind = str_field(target_val, "kind", "kind").ok_or_else(|| "invalid".to_string())?;
+    let target_json = match target_kind.as_str() {
+        "local_space" | "localSpace" => {
+            let space_id = str_field(target_val, "space_id", "spaceId").ok_or_else(|| "invalid".to_string())?;
+            let branch = str_field(target_val, "branch", "branch");
+            let create_worktree = bool_field(target_val, "create_worktree", "createWorktree").unwrap_or(false);
+            json!({
+                "kind": "localSpace",
+                "spaceId": space_id,
+                "branch": branch,
+                "createWorktree": create_worktree,
+            })
+        }
+        "cloud" => {
+            let repo_url = str_field(target_val, "repo_url", "repoUrl");
+            let branch = str_field(target_val, "branch", "branch");
+            json!({
+                "kind": "cloud",
+                "repoUrl": repo_url,
+                "branch": branch,
+            })
+        }
+        _ => return Err("invalid".to_string()),
+    };
+    Ok(json!({
+        "sourceChatId": source_chat_id,
+        "atMessageId": at_message_id,
+        "target": target_json,
+        "title": title,
+    }))
+}
+
+fn fork_result_value(answer: &Json) -> Result<Value, String> {
+    let chat_id = answer
+        .get("chatId")
+        .or_else(|| answer.get("chat_id"))
+        .and_then(Json::as_str)
+        .or_else(|| answer.get("chat").and_then(|c| c.get("id")).and_then(Json::as_str))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid".to_string())?;
+    let chat = answer.get("chat").map_or(Value::Nil, json_scalar);
+    let forked_from = answer
+        .get("forkedFrom")
+        .or_else(|| answer.get("forked_from"))
+        .map_or(Value::Nil, json_scalar);
+    let copied_messages = answer
+        .get("copiedMessages")
+        .or_else(|| answer.get("copied_messages"))
+        .and_then(Json::as_u64)
+        .unwrap_or(0) as f64;
+    Ok(Value::record([
+        ("chat_id", Value::from(chat_id)),
+        ("chat", chat),
+        ("forked_from", forked_from),
+        ("copied_messages", Value::Num(copied_messages)),
+    ]))
+}
+
 pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let mp = MULTIPLAYER.with(Rc::clone);
 
@@ -1045,6 +1123,20 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             }
         }
     });
+
+    host.async_action("multiplayer.fork_chat", move |args| {
+        let allowed = crate::plugins::preview::refuse("multiplayer.fork_chat");
+        let params = build_fork_chat_params(&args);
+        async move {
+            allowed?;
+            let params = params?;
+            let answer = engine::get()
+                .call("ForkChat", params)
+                .await
+                .map_err(|e| map_fork_error(&e))?;
+            fork_result_value(&answer)
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1191,5 +1283,125 @@ mod tests {
         assert_eq!(comments.len(), 2);
         assert_eq!(comments[0].id, "n1");
         assert_eq!(comments[1].id, "n2");
+    }
+
+    #[test]
+    fn fork_chat_params_accepts_snake_and_camel_case_and_emits_rpc_contract() {
+        let snake_local = Value::record([
+            ("source_chat_id", Value::from("c_shared_1")),
+            ("at_message_id", Value::from("m_42")),
+            ("title", Value::from("Forked investigation")),
+            (
+                "target",
+                Value::record([
+                    ("kind", Value::from("local_space")),
+                    ("space_id", Value::from("sp_atlas")),
+                    ("branch", Value::from("feat/fork")),
+                    ("create_worktree", Value::Bool(true)),
+                ]),
+            ),
+        ]);
+        let params = build_fork_chat_params(&snake_local).expect("snake local params");
+        assert_eq!(
+            params,
+            json!({
+                "sourceChatId": "c_shared_1",
+                "atMessageId": "m_42",
+                "target": {
+                    "kind": "localSpace",
+                    "spaceId": "sp_atlas",
+                    "branch": "feat/fork",
+                    "createWorktree": true,
+                },
+                "title": "Forked investigation",
+            })
+        );
+
+        let camel_cloud = Value::record([
+            ("sourceChatId", Value::from("c_shared_2")),
+            (
+                "target",
+                Value::record([
+                    ("kind", Value::from("cloud")),
+                    ("repoUrl", Value::from("https://github.com/acme/repo")),
+                    ("branch", Value::from("main")),
+                ]),
+            ),
+        ]);
+        let cloud_params = build_fork_chat_params(&camel_cloud).expect("camel cloud params");
+        assert_eq!(
+            cloud_params,
+            json!({
+                "sourceChatId": "c_shared_2",
+                "atMessageId": null,
+                "target": {
+                    "kind": "cloud",
+                    "repoUrl": "https://github.com/acme/repo",
+                    "branch": "main",
+                },
+                "title": null,
+            })
+        );
+
+        let camel_local = Value::record([
+            ("sourceChatId", Value::from("c_shared_3")),
+            (
+                "target",
+                Value::record([
+                    ("kind", Value::from("localSpace")),
+                    ("spaceId", Value::from("sp_borealis")),
+                ]),
+            ),
+        ]);
+        let camel_local_params = build_fork_chat_params(&camel_local).expect("camel local params");
+        assert_eq!(
+            camel_local_params,
+            json!({
+                "sourceChatId": "c_shared_3",
+                "atMessageId": null,
+                "target": {
+                    "kind": "localSpace",
+                    "spaceId": "sp_borealis",
+                    "branch": null,
+                    "createWorktree": false,
+                },
+                "title": null,
+            })
+        );
+
+        let missing_space = Value::record([
+            ("source_chat_id", Value::from("c_shared_1")),
+            ("target", Value::record([("kind", Value::from("local_space"))])),
+        ]);
+        assert_eq!(build_fork_chat_params(&missing_space).unwrap_err(), "invalid");
+
+        let bad_kind = Value::record([
+            ("source_chat_id", Value::from("c_shared_1")),
+            ("target", Value::record([("kind", Value::from("unknown"))])),
+        ]);
+        assert_eq!(build_fork_chat_params(&bad_kind).unwrap_err(), "invalid");
+    }
+
+    #[test]
+    fn fork_chat_result_serializes_luau_record() {
+        let answer = json!({
+            "chatId": "c_fork_99",
+            "chat": { "id": "c_fork_99", "title": "Auth fork", "spaceId": "sp_atlas" },
+            "forkedFrom": {
+                "sourceChatId": "c_shared_1",
+                "atMessageId": "m_42",
+                "forkedAtMs": 1760000000000_i64,
+                "forkedByUserId": "user_ada"
+            },
+            "copiedMessages": 7
+        });
+        let val = fork_result_value(&answer).expect("valid ForkChatResult");
+        assert_eq!(val.field("chat_id").map(text).as_deref(), Some("c_fork_99"));
+        assert_eq!(val.field("copied_messages").and_then(Value::as_f64), Some(7.0));
+        let chat = val.field("chat").expect("chat record");
+        assert_eq!(chat.field("title").map(text).as_deref(), Some("Auth fork"));
+        let origin = val.field("forked_from").expect("forked_from record");
+        assert_eq!(origin.field("sourceChatId").map(text).as_deref(), Some("c_shared_1"));
+        assert_eq!(origin.field("atMessageId").map(text).as_deref(), Some("m_42"));
     }
 }

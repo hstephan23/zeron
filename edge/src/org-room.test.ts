@@ -8,7 +8,8 @@ import {
   isHostKind,
   isOrgShareRole,
   isPresenceState,
-  isShareMemberRole
+  isShareMemberRole,
+  isSharedPeerGrant
 } from "./share-types";
 
 describe("org-room helpers", () => {
@@ -97,5 +98,27 @@ describe("share type guards", () => {
     for (const invalid of ["idle", "offline", "", null, {}]) {
       expect(isPresenceState(invalid)).toBe(false);
     }
+  });
+
+  it("validates SharedPeerGrant strictly", () => {
+    const valid = {
+      userId: "u1",
+      orgId: "o1",
+      chatId: "c1",
+      rootChatId: "c1",
+      spaceId: null,
+      role: "driver",
+      hostKind: "local",
+      allowFileWrite: false,
+      allowTerminal: true,
+      ownerOnlyApprovals: true
+    };
+    expect(isSharedPeerGrant(valid)).toBe(true);
+    expect(isSharedPeerGrant({ ...valid, spaceId: "sp-1", role: "owner", hostKind: "org_cloud" })).toBe(true);
+    expect(isSharedPeerGrant({ ...valid, role: "viewer" })).toBe(false);
+    expect(isSharedPeerGrant({ ...valid, hostKind: "unknown" })).toBe(false);
+    expect(isSharedPeerGrant({ ...valid, allowTerminal: "true" })).toBe(false);
+    expect(isSharedPeerGrant({ ...valid, userId: "" })).toBe(false);
+    expect(isSharedPeerGrant(null)).toBe(false);
   });
 });

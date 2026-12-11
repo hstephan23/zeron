@@ -86,6 +86,40 @@ export type ResolvedMember = {
 	you: boolean?,
 }
 
+export type ForkTarget = {
+	kind: "local_space" | "localSpace" | "cloud",
+	space_id: string?,
+	spaceId: string?,
+	branch: string?,
+	create_worktree: boolean?,
+	createWorktree: boolean?,
+	repo_url: string?,
+	repoUrl: string?,
+}
+
+export type ForkChatParams = {
+	source_chat_id: string?,
+	sourceChatId: string?,
+	at_message_id: string?,
+	atMessageId: string?,
+	target: ForkTarget,
+	title: string?,
+}
+
+export type ForkOrigin = {
+	sourceChatId: string?,
+	atMessageId: string?,
+	forkedAtMs: number?,
+	forkedByUserId: string?,
+}
+
+export type ForkChatResult = {
+	chat_id: string,
+	chat: any?,
+	forked_from: ForkOrigin?,
+	copied_messages: number,
+}
+
 local M = {}
 
 M.shares_now = ui.shared("multiplayer.shares", {
@@ -332,6 +366,10 @@ function M.delete_comment(chat_id: string, comment_id: string): any
 		chat_id = chat_id,
 		comment_id = comment_id,
 	})
+end
+
+function M.fork_chat(params: ForkChatParams): any
+	return ui.call("multiplayer.fork_chat", params)
 end
 
 return M

@@ -242,14 +242,29 @@ local function Session(id: Id?): Node
 							title = if is_frozen
 								then locale.t("multiplayer.readonly.frozen_banner")
 								else locale.t("multiplayer.readonly.viewer_banner"),
-							action = {
-								label = locale.t("multiplayer.notes.button"),
-								on_click = function()
-									local panel: any = boundary.load("@app/screens/panel")
-									if panel and panel.show_notes then
-										panel.show_notes()
-									end
-								end,
+							actions = {
+								{
+									label = locale.t("multiplayer.notes.button"),
+									on_click = function()
+										local panel: any = boundary.load("@app/screens/panel")
+										if panel and panel.show_notes then
+											panel.show_notes()
+										end
+									end,
+								},
+								{
+									label = locale.t("multiplayer.fork.button"),
+									primary = true,
+									on_click = function()
+										local open_id = which()
+										if open_id and open_id ~= "" then
+											local modal: any = boundary.load("@app/screens/chat/fork_modal")
+											if modal and modal.open_for then
+												modal.open_for(open_id)
+											end
+										end
+									end,
+								},
 							},
 						},
 					}

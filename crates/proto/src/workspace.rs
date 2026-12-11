@@ -21,6 +21,7 @@ pub mod capabilities {
     pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
     pub const MULTIPLAYER_V1: &str = "multiplayer-v1";
     pub const SESSION_COMMENTS_V1: &str = "session-comments-v1";
+    pub const SESSION_FORK_V1: &str = "session-fork-v1";
 
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
@@ -40,6 +41,7 @@ pub mod capabilities {
         ASYNC_DELEGATION_V1,
         MULTIPLAYER_V1,
         SESSION_COMMENTS_V1,
+        SESSION_FORK_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -178,6 +180,7 @@ mod tests {
                     "async-delegation-v1",
                     "multiplayer-v1",
                     "session-comments-v1",
+                    "session-fork-v1",
                     "voice-client-media-v1"
                 ],
             })

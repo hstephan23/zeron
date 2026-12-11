@@ -4490,3 +4490,65 @@ async fn presence_and_comment_frames_update_snapshots_and_emit_events() {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn driver_cmd_sends_0x19_and_decodes_0x1a_broadcast() {
+    let (p1, mut end1) = pipe_pair();
+    let (fetch, _) = fetcher(b"");
+    let sink = Arc::new(RecordingSink::default());
+
+    let join = tokio::spawn(ChatClient::connect_with_tuned(
+        connector(vec![p1]),
+        sink,
+        fetch,
+        "dev-1",
+        0,
+        ChatTuning::default(),
+    ));
+    serve_join(
+        &mut end1,
+        serde_json::json!({
+            "headSeq": 0,
+            "seqFloor": 0,
+            "checkpointSeq": 0,
+            "checkpointSize": 0
+        }),
+        &[],
+        Vec::new(),
+        false,
+    )
+    .await;
+    let client = join.await.unwrap().unwrap();
+    let mut events = client.events();
+
+    client.send_driver_cmd("cmd-99").unwrap();
+    let out = expect_kind(&mut end1, frame_type::DRIVER_CMD).await;
+    assert_eq!(out.header["commandId"], "cmd-99");
+
+    let author = zeron_proto::CommandAuthor {
+        command_id: "cmd-99".into(),
+        author_user_id: "user-alice".into(),
+        role: zeron_proto::ShareRole::Driver,
+        created_at: 1_700_000_010_000,
+    };
+    send(
+        &end1,
+        frame_type::DRIVER_CMD_BROADCAST,
+        serde_json::to_value(&author).unwrap(),
+        &[],
+    )
+    .await;
+
+    loop {
+        if let ChatEvent::DriverCommand(got) = events.recv().await.unwrap() {
+            assert_eq!(got, author);
+            break;
+        }
+    }
+    assert_eq!(client.command_author("cmd-99"), Some(author));
+
+    client.set_read_only(true);
+    assert!(client.send_driver_cmd("cmd-ro").is_err());
+
+    client.shutdown().await;
+}

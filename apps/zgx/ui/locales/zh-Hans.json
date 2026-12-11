@@ -4369,6 +4369,39 @@
       "frozen": "此共享会话已冻结",
       "offline": "离线时不可用",
       "generic": "无法更新多人协作状态"
+    },
+    "author": {
+      "sent_by": "由 {name} 发送"
+    },
+    "fork": {
+      "button": "分叉",
+      "modal_title": "分叉会话",
+      "modal_body": "在本地项目或云端沙盒中创建此对话的私有副本。",
+      "target_label": "分叉目标",
+      "target_local": "本地项目",
+      "target_cloud": "云端",
+      "space_label": "项目",
+      "space_placeholder": "选择一个本地项目",
+      "space_required": "请选择要分叉到的本地项目。",
+      "no_spaces_title": "暂无本地项目",
+      "no_spaces_body": "请先添加本地项目，或切换到云端来分叉此会话。",
+      "branch_label": "分支（可选）",
+      "branch_placeholder": "例如 feat/my-fork",
+      "create_worktree": "创建 Git 工作树",
+      "create_worktree_desc": "指定分支时在此项目中检出独立的工作树。",
+      "repo_url_label": "仓库 URL（可选）",
+      "repo_url_placeholder": "https://github.com/org/repo",
+      "title_label": "会话标题（可选）",
+      "title_placeholder": "默认复制原会话标题",
+      "at_message_note": "将分叉截至消息 {id} 的对话记录。",
+      "submit": "分叉会话",
+      "busy": "正在分叉…",
+      "busy_detail": "正在复制对话记录并准备目标工作区…",
+      "error_title": "无法分叉会话",
+      "error_not_found": "找不到源会话。",
+      "error_invalid": "请检查目标项目或分支设置后重试。",
+      "error_outdated": "请先更新引擎后再分叉共享会话。",
+      "error_generic": "分叉此会话时出现问题。"
     }
   }
 }

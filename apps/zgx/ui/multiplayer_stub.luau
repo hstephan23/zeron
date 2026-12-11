@@ -2,6 +2,7 @@
 
 local auth = require("@account/auth")
 local multiplayer = require("@account/multiplayer")
+local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
 local settings_store = require("@app/screens/settings/store")
 
@@ -12,8 +13,14 @@ local shares_map = ui.state("multiplayer_stub_shares", {} :: { [string]: multipl
 local share_order = ui.state("multiplayer_stub_order", {} :: { string })
 local presence_map = ui.state("multiplayer_stub_presence", {} :: { [string]: { multiplayer.PresenceMember } })
 local comments_map = ui.state("multiplayer_stub_comments", {} :: { [string]: { multiplayer.ChatComment } })
+local forks_log = ui.state("multiplayer_stub_forks", {} :: { any })
 local active_chat = ui.state("multiplayer_stub_active_chat", nil :: string?)
+local fixture_chats = ui.shared("fixture.chats", {} :: { [string]: any })
 local next_seq = 100
+local next_fork = 0
+local fork_fail_next: string? = nil
+local fork_hold = false
+local pending_fork: { ok: ((any) -> ())?, bad: ((any) -> ())?, finish: () -> any }? = nil
 
 local function log(entry: string)
 	calls:push(entry)
@@ -363,12 +370,142 @@ mp.delete_comment = function(chat_id: string, comment_id: string): any
 	return settled({ comment = deleted })
 end
 
+mp.fork_chat = function(params: multiplayer.ForkChatParams): any
+	local source_chat_id = tostring(params.source_chat_id or params.sourceChatId or "")
+	local target = params.target
+	if source_chat_id == "" or type(target) ~= "table" then
+		return settled(nil, "invalid")
+	end
+	local raw_kind = tostring(target.kind or "")
+	local is_local = raw_kind == "local_space" or raw_kind == "localSpace"
+	local is_cloud = raw_kind == "cloud"
+	if not is_local and not is_cloud then
+		return settled(nil, "invalid")
+	end
+	local space_id = if target.space_id and target.space_id ~= ""
+		then target.space_id
+		elseif target.spaceId and target.spaceId ~= "" then target.spaceId
+		else nil
+	if is_local and not space_id then
+		return settled(nil, "invalid")
+	end
+	local branch = if target.branch and target.branch ~= "" then target.branch else nil
+	local create_worktree = target.create_worktree == true or target.createWorktree == true
+	local repo_url = if target.repo_url and target.repo_url ~= ""
+		then target.repo_url
+		elseif target.repoUrl and target.repoUrl ~= "" then target.repoUrl
+		else nil
+	local at_message_id = if params.at_message_id and params.at_message_id ~= ""
+		then params.at_message_id
+		elseif params.atMessageId and params.atMessageId ~= "" then params.atMessageId
+		else nil
+	local title = if params.title and params.title ~= "" then params.title else nil
+
+	if is_local then
+		log(`multiplayer.fork_chat:{source_chat_id}:local:{space_id or ""}:{branch or ""}:{tostring(create_worktree)}`)
+	else
+		log(`multiplayer.fork_chat:{source_chat_id}:cloud:{repo_url or ""}:{branch or ""}`)
+	end
+
+	if fork_fail_next then
+		local err = fork_fail_next
+		fork_fail_next = nil
+		return settled(nil, err)
+	end
+
+	local function finish(): any
+		next_fork += 1
+		local new_id = `fork_{next_fork}`
+		local prev_share = shares_map:peek()[source_chat_id]
+		local resolved_title = title or `Fork of {if prev_share and prev_share.title then prev_share.title else source_chat_id}`
+		local source_fixture = fixture_chats:peek()[source_chat_id]
+		local copied_messages = if source_fixture and type(source_fixture.messages) == "table" then #source_fixture.messages else 2
+		local chat_record = {
+			id = new_id,
+			title = resolved_title,
+			project = if is_local then space_id else nil,
+			device = if is_cloud then "cloud-1" else "mac",
+			branch = branch,
+			cloud = is_cloud,
+			updated = os.time(),
+			created = os.time(),
+			agent = "claude",
+		}
+		local origin: multiplayer.ForkOrigin = {
+			sourceChatId = source_chat_id,
+			atMessageId = at_message_id,
+			forkedAtMs = os.time() * 1000,
+			forkedByUserId = my_user_id(),
+		}
+		local req_entry = {
+			chat_id = new_id,
+			source_chat_id = source_chat_id,
+			at_message_id = at_message_id,
+			title = title,
+			target = if is_local
+				then { kind = "localSpace", spaceId = space_id, branch = branch, createWorktree = create_worktree }
+				else { kind = "cloud", repoUrl = repo_url, branch = branch },
+		}
+		forks_log:push(req_entry)
+
+		local next_fixtures = table.clone(fixture_chats:peek())
+		next_fixtures[new_id] = {
+			session = {
+				id = new_id,
+				state = "ready",
+				title = resolved_title,
+				project = if is_local then space_id else nil,
+				device = if is_cloud then "cloud-1" else "mac",
+				branch = branch,
+				cloud = is_cloud,
+				shared = false,
+				role = "owner",
+			},
+			messages = if source_fixture and type(source_fixture.messages) == "table"
+				then table.clone(source_fixture.messages)
+				else { { id = `{new_id}-m1`, role = "assistant", text = `Forked from {source_chat_id}` } },
+		}
+		fixture_chats:set(next_fixtures)
+
+		local now = sessions.now:peek()
+		if now and now.state == "ready" then
+			local next_now = table.clone(now) :: any
+			local next_chats = table.clone(now.chats or {})
+			table.insert(next_chats, 1, chat_record)
+			next_now.chats = next_chats
+			sessions.now:set(next_now)
+		end
+
+		return {
+			chat_id = new_id,
+			chat = chat_record,
+			forked_from = origin,
+			copied_messages = copied_messages,
+		}
+	end
+
+	if fork_hold then
+		local p: { [string]: any } = { done = false }
+		function p.after(_self: any, ok: ((any) -> ())?, bad: ((any) -> ())?)
+			pending_fork = { ok = ok, bad = bad, finish = finish }
+		end
+		return p
+	end
+
+	return settled(finish())
+end
+
 local function reset_all()
 	calls:set({})
 	shares_map:set({})
 	share_order:set({})
 	presence_map:set({})
 	comments_map:set({})
+	forks_log:set({})
+	next_fork = 0
+	fork_fail_next = nil
+	fork_hold = false
+	pending_fork = nil
 	sync()
 end
 
@@ -518,6 +655,35 @@ ui.command {
 		p.allowWholeOrgShare = true
 		p.allowLocalHostDrivers = false
 		settings_store.policies:set(p)
+	end,
+}
+
+ui.command {
+	id = "multiplayer_stub.fork_fail_next",
+	title = "Fail the next fork_chat call",
+	run = function()
+		fork_fail_next = "policy_denied"
+	end,
+}
+
+ui.command {
+	id = "multiplayer_stub.hold_fork",
+	title = "Hold the next fork_chat call pending",
+	run = function()
+		fork_hold = true
+	end,
+}
+
+ui.command {
+	id = "multiplayer_stub.finish_fork",
+	title = "Finish the held fork_chat call",
+	run = function()
+		fork_hold = false
+		local held = pending_fork
+		pending_fork = nil
+		if held and held.ok then
+			held.ok(held.finish())
+		end
 	end,
 }
 

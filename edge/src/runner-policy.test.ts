@@ -117,7 +117,8 @@ describe("runner policy", () => {
       ["PUT", "/blob/c1/p1"],
       ["POST", "/runner/heartbeat"],
       ["PUT", "/attachments/a1"],
-      ["GET", "/preview/o/ws"]
+      ["GET", "/preview/o/ws"],
+      ["GET", "/preview/chat/c1/ws"]
     ]) {
       expect(refused(runner, method!, path!), `${method} ${path}`).toBe(false);
     }

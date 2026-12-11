@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
-import { AUTH_ORG_ADMIN_HEADER, AUTH_ORG_HEADER, AUTH_USER_HEADER, type Env } from "./env";
+import { AUTH_ORG_ADMIN_HEADER, AUTH_ORG_HEADER, AUTH_USER_HEADER, apnsConfig, type Env } from "./env";
 import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
+import { apnsSharePayload } from "./push-notify";
 import {
   ALL_POLICY_KEYS,
   DEFAULT_ORG_POLICIES,
@@ -21,6 +22,7 @@ import {
   type OrgNotification,
   type OrgShareRole,
   type ResolvedChatAccess,
+  type SharedPeerGrant,
   type ShareMemberRecord,
   type ShareMemberRole,
   type ShareRecord,
@@ -32,11 +34,13 @@ export { DEFAULT_ORG_POLICIES, orgRoomName, parseOrgPolicyPatch, type OrgPolicie
 export type {
   AclSyncPayload,
   ChatAccessDetail,
+  CommandAuthorRecord,
   HostKind,
   MentionNotificationInput,
   OrgNotification,
   OrgShareRole,
   ResolvedChatAccess,
+  SharedPeerGrant,
   ShareMemberRecord,
   ShareMemberRole,
   ShareRecord,
@@ -492,6 +496,51 @@ export class OrgRoom extends DurableObject<Env> {
     }
   }
 
+  private dispatchSharePushNotifications(orgId: string, notes: readonly OrgNotification[]): void {
+    if (notes.length === 0 || !orgId || !this.env.REGISTRY_ROOMS) return;
+    if (!apnsConfig(this.env)) return;
+    const tasks: Promise<unknown>[] = [];
+    for (const note of notes) {
+      if (note.kind !== "share_invited" && note.kind !== "mention") continue;
+      const chatId = note.chatId ?? "";
+      if (!chatId) continue;
+      const shareTitle =
+        typeof note.payload.title === "string"
+          ? note.payload.title
+          : this.readShareRow(chatId)?.title ?? undefined;
+      const payload = apnsSharePayload(chatId, note.kind, {
+        title: shareTitle,
+        actorUserId: note.actorUserId,
+        role: typeof note.payload.role === "string" ? note.payload.role : undefined,
+        bodyPreview: typeof note.payload.bodyPreview === "string" ? note.payload.bodyPreview : undefined
+      });
+      const stub = this.env.REGISTRY_ROOMS.get(
+        this.env.REGISTRY_ROOMS.idFromName(`reg1/${orgId}/${note.recipientUserId}`)
+      );
+      tasks.push(
+        stub
+          .fetch("https://registry/push-notify", {
+            method: "POST",
+            headers: {
+              [AUTH_USER_HEADER]: note.recipientUserId,
+              "content-type": "application/json"
+            },
+            body: JSON.stringify({
+              chatId,
+              category: note.kind,
+              collapseId: chatId,
+              payload
+            })
+          })
+          .then((res) => res.arrayBuffer())
+          .catch(() => {})
+      );
+    }
+    if (tasks.length > 0) {
+      this.ctx.waitUntil(Promise.allSettled(tasks));
+    }
+  }
+
   private broadcastShareDelta(
     chatId: string,
     orgId: string,
@@ -521,6 +570,65 @@ export class OrgRoom extends DurableObject<Env> {
         }
       } catch {
       }
+    }
+  }
+
+  private async revokePeerSockets(
+    targets: ReadonlyArray<{
+      readonly deviceId?: string;
+      readonly chatId?: string;
+      readonly childChatIds?: readonly string[];
+      readonly ownerUserId: string;
+      readonly body: {
+        readonly userId?: string;
+        readonly chatId?: string;
+        readonly excludeUserIds?: readonly string[];
+      };
+    }>,
+    orgId: string
+  ): Promise<void> {
+    if (targets.length === 0) return;
+    const ops: Promise<unknown>[] = [];
+    for (const target of targets) {
+      const payload = JSON.stringify(target.body);
+      const headers = {
+        [AUTH_USER_HEADER]: target.ownerUserId,
+        "content-type": "application/json"
+      };
+      if (target.deviceId && this.env.DEVICE_ROOMS) {
+        const roomNames = orgId
+          ? [`d3/${orgId}/${target.deviceId}`, `d2/${target.deviceId}`]
+          : [`d2/${target.deviceId}`];
+        for (const roomName of roomNames) {
+          const stub = this.env.DEVICE_ROOMS.get(this.env.DEVICE_ROOMS.idFromName(roomName));
+          ops.push(
+            stub
+              .fetch("https://device/revoke-peer", { method: "POST", headers, body: payload })
+              .then((res) => res.arrayBuffer())
+              .catch(() => {})
+          );
+        }
+      }
+      if (target.chatId && this.env.PREVIEW_ROOMS) {
+        const previewBody = JSON.stringify({
+          ...(target.body.userId ? { userId: target.body.userId } : {}),
+          ...(target.body.excludeUserIds ? { excludeUserIds: target.body.excludeUserIds } : {})
+        });
+        for (const previewChatId of new Set([target.chatId, ...(target.childChatIds ?? [])])) {
+          const stub = this.env.PREVIEW_ROOMS.get(
+            this.env.PREVIEW_ROOMS.idFromName(`preview-chat1/${previewChatId}`)
+          );
+          ops.push(
+            stub
+              .fetch("https://preview/revoke-peer", { method: "POST", headers, body: previewBody })
+              .then((res) => res.arrayBuffer())
+              .catch(() => {})
+          );
+        }
+      }
+    }
+    if (ops.length > 0) {
+      await Promise.allSettled(ops);
     }
   }
 
@@ -616,6 +724,7 @@ export class OrgRoom extends DurableObject<Env> {
         ownerUserId: share.owner_user_id,
         hostDeviceId: share.host_device_id,
         hostKind: share.host_kind,
+        spaceId: share.space_id ?? null,
         orgRole: share.org_role,
         role,
         frozen: share.frozen !== 0,
@@ -631,6 +740,41 @@ export class OrgRoom extends DurableObject<Env> {
   async resolveChatAccess(chatId: string, userId: string): Promise<ResolvedChatAccess | null> {
     const detail = await this.resolveChatAccessDetail(chatId, userId);
     return detail.access;
+  }
+
+  async resolveDeviceAccess(deviceId: string, userId: string, chatId: string): Promise<SharedPeerGrant | null> {
+    if (this.checkPurged()) return null;
+    if (!deviceId || !userId || !chatId) return null;
+    const detail = await this.resolveChatAccessDetail(chatId, userId);
+    if (detail.revoked || !detail.access) return null;
+    const access = detail.access;
+    if (access.frozen) return null;
+    if (access.role !== "owner" && access.role !== "driver") return null;
+    if (access.hostDeviceId !== deviceId) return null;
+
+    const policies = this.readPolicies();
+    if (access.hostKind === "local" && access.role === "driver" && !policies.allowLocalHostDrivers) {
+      return null;
+    }
+    if (!policies.allowWholeOrgShare && access.role !== "owner") {
+      const isDirectMember = access.members.some((m) => m.userId === userId);
+      if (!isDirectMember) return null;
+    }
+
+    const isOrgCloud = access.hostKind === "org_cloud";
+    const isOwner = access.role === "owner";
+    return {
+      userId,
+      orgId: access.orgId,
+      chatId,
+      rootChatId: access.rootChatId,
+      spaceId: access.spaceId,
+      role: access.role,
+      hostKind: access.hostKind,
+      allowFileWrite: isOwner || isOrgCloud ? true : access.localWriteOptIn,
+      allowTerminal: isOwner || isOrgCloud ? true : access.localTerminalOptIn,
+      ownerOnlyApprovals: access.ownerOnlyApprovals
+    };
   }
 
   resolveChildRoot(chatId: string): string | null {
@@ -710,6 +854,7 @@ export class OrgRoom extends DurableObject<Env> {
     for (const note of created) {
       this.sendNotificationToUser(note);
     }
+    this.dispatchSharePushNotifications(orgId, created);
     return created.length;
   }
 
@@ -807,13 +952,34 @@ export class OrgRoom extends DurableObject<Env> {
     }
 
     const syncTasks: Promise<void>[] = [];
+    const peerRevocations: Array<{
+      readonly deviceId?: string;
+      readonly chatId?: string;
+      readonly childChatIds?: readonly string[];
+      readonly ownerUserId: string;
+      readonly body: { readonly userId?: string; readonly chatId?: string };
+    }> = [];
     for (const chatId of allAffectedChatIds) {
       const share = this.readShareRow(chatId);
       if (!share || share.deleted_at !== null) continue;
       const members = this.readShareMembers(chatId);
-      const targets = [chatId, ...this.listChildIdsForRoot(chatId)];
+      const childIds = this.listChildIdsForRoot(chatId);
+      const targets = [chatId, ...childIds];
       syncTasks.push(this.pushChatAclSync(targets, orgId, this.syncPayloadForShare(share, members, userId)));
+      const frozenByDeparture =
+        share.owner_user_id === userId &&
+        (share.host_kind === "local" || share.host_kind === "personal_cloud");
+      peerRevocations.push({
+        ...(share.host_device_id ? { deviceId: share.host_device_id } : {}),
+        chatId,
+        childChatIds: childIds,
+        ownerUserId: share.owner_user_id,
+        body: frozenByDeparture
+          ? { chatId: share.root_chat_id }
+          : { userId, chatId: share.root_chat_id }
+      });
     }
+    syncTasks.push(this.revokePeerSockets(peerRevocations, orgId));
     await Promise.allSettled(syncTasks);
 
     return nextEpoch;
@@ -885,7 +1051,63 @@ export class OrgRoom extends DurableObject<Env> {
       if (!patch) return json({ error: "invalid" }, 400);
       const policies = this.updatePolicies(patch, userId);
       this.broadcast({ type: "policy_update", policies });
+      const revocations: Array<{
+        readonly deviceId?: string;
+        readonly ownerUserId: string;
+        readonly body: { readonly chatId?: string; readonly excludeUserIds?: readonly string[] };
+      }> = [];
+      if (patch.allowLocalHostDrivers === false) {
+        const localShares = this.ctx.storage.sql
+          .exec(
+            "SELECT * FROM shares WHERE deleted_at IS NULL AND host_kind = 'local' AND host_device_id != ''"
+          )
+          .toArray() as unknown as ShareRow[];
+        for (const s of localShares) {
+          revocations.push({
+            deviceId: s.host_device_id,
+            ownerUserId: s.owner_user_id,
+            body: { chatId: s.root_chat_id, excludeUserIds: [s.owner_user_id] }
+          });
+        }
+      }
+      if (patch.allowWholeOrgShare === false) {
+        const orgShares = this.ctx.storage.sql
+          .exec(
+            "SELECT * FROM shares WHERE deleted_at IS NULL AND org_role != 'none' AND host_device_id != ''"
+          )
+          .toArray() as unknown as ShareRow[];
+        for (const s of orgShares) {
+          const members = this.readShareMembers(s.chat_id);
+          revocations.push({
+            deviceId: s.host_device_id,
+            ownerUserId: s.owner_user_id,
+            body: {
+              chatId: s.root_chat_id,
+              excludeUserIds: [
+                s.owner_user_id,
+                ...members.filter((m) => m.role === "driver").map((m) => m.userId)
+              ]
+            }
+          });
+        }
+      }
+      await this.revokePeerSockets(revocations, orgId);
       return json({ policies });
+    }
+
+    if (url.pathname === "/resolve-device-access" && request.method === "POST") {
+      const raw = await readJsonBody(request, 16 * 1024);
+      if (!isPlainObject(raw)) return json({ error: "invalid" }, 400);
+      const deviceId = typeof raw.deviceId === "string" ? raw.deviceId : "";
+      const chatId = typeof raw.chatId === "string" ? raw.chatId : "";
+      const targetUserId =
+        typeof raw.userId === "string" && USER_ID_RE.test(raw.userId) ? raw.userId : userId;
+      if (!ID_RE.test(deviceId) || !ID_RE.test(chatId)) {
+        return json({ error: "invalid" }, 400);
+      }
+      const grant = await this.resolveDeviceAccess(deviceId, targetUserId, chatId);
+      if (!grant) return json({ error: "forbidden", grant: null }, 403);
+      return json({ grant });
     }
 
     if (url.pathname === "/shares" && request.method === "GET") {
@@ -1219,9 +1441,107 @@ export class OrgRoom extends DurableObject<Env> {
     for (const note of createdNotifications) {
       this.sendNotificationToUser(note);
     }
+    this.dispatchSharePushNotifications(orgId, createdNotifications);
 
-    const targets = [chatId, ...this.listChildIdsForRoot(chatId)];
+    const childIds = this.listChildIdsForRoot(chatId);
+    const targets = [chatId, ...childIds];
     await this.pushChatAclSync(targets, orgId, this.syncPayloadForShare(saved, savedMembers));
+
+    if (activeExisting) {
+      const revocations: Array<{
+        readonly deviceId?: string;
+        readonly chatId?: string;
+        readonly childChatIds?: readonly string[];
+        readonly ownerUserId: string;
+        readonly body: {
+          readonly userId?: string;
+          readonly chatId?: string;
+          readonly excludeUserIds?: readonly string[];
+        };
+      }> = [];
+      const becameFrozen = activeExisting.frozen === 0 && saved.frozen !== 0;
+      const tightenedNonCloud =
+        saved.host_kind !== "org_cloud" &&
+        ((activeExisting.local_write_opt_in !== 0 && !localWriteOptIn) ||
+          (activeExisting.local_terminal_opt_in !== 0 && !localTerminalOptIn) ||
+          (activeExisting.owner_only_approvals === 0 && ownerOnlyApprovals));
+
+      if (becameFrozen) {
+        revocations.push({
+          ...(saved.host_device_id ? { deviceId: saved.host_device_id } : {}),
+          chatId,
+          childChatIds: childIds,
+          ownerUserId: saved.owner_user_id,
+          body: { chatId: saved.root_chat_id }
+        });
+      } else {
+        if (tightenedNonCloud && saved.host_device_id) {
+          revocations.push({
+            deviceId: saved.host_device_id,
+            ownerUserId: saved.owner_user_id,
+            body: { chatId: saved.root_chat_id }
+          });
+        }
+        if (activeExisting.host_device_id && activeExisting.host_device_id !== saved.host_device_id) {
+          revocations.push({
+            deviceId: activeExisting.host_device_id,
+            ownerUserId: saved.owner_user_id,
+            body: { chatId: saved.root_chat_id }
+          });
+        }
+        if (activeExisting.org_role !== "none" && saved.org_role === "none") {
+          const keepPreviewUsers = [saved.owner_user_id, ...savedMembers.map((m) => m.userId)];
+          const keepDeviceDrivers = [
+            saved.owner_user_id,
+            ...savedMembers.filter((m) => m.role === "driver").map((m) => m.userId)
+          ];
+          revocations.push({
+            chatId,
+            childChatIds: childIds,
+            ownerUserId: saved.owner_user_id,
+            body: { excludeUserIds: keepPreviewUsers }
+          });
+          if (saved.host_device_id) {
+            revocations.push({
+              deviceId: saved.host_device_id,
+              ownerUserId: saved.owner_user_id,
+              body: { chatId: saved.root_chat_id, excludeUserIds: keepDeviceDrivers }
+            });
+          }
+        } else if (activeExisting.org_role === "driver" && saved.org_role === "viewer" && saved.host_device_id) {
+          revocations.push({
+            deviceId: saved.host_device_id,
+            ownerUserId: saved.owner_user_id,
+            body: {
+              chatId: saved.root_chat_id,
+              excludeUserIds: [
+                saved.owner_user_id,
+                ...savedMembers.filter((m) => m.role === "driver").map((m) => m.userId)
+              ]
+            }
+          });
+        }
+        for (const prev of existingMembers) {
+          const afterRole = this.resolveRoleForShareRow(saved, savedMembers, prev.userId, false);
+          if (afterRole === null) {
+            revocations.push({
+              ...(saved.host_device_id ? { deviceId: saved.host_device_id } : {}),
+              chatId,
+              childChatIds: childIds,
+              ownerUserId: saved.owner_user_id,
+              body: { userId: prev.userId, chatId: saved.root_chat_id }
+            });
+          } else if (prev.role === "driver" && afterRole === "viewer" && saved.host_device_id) {
+            revocations.push({
+              deviceId: saved.host_device_id,
+              ownerUserId: saved.owner_user_id,
+              body: { userId: prev.userId, chatId: saved.root_chat_id }
+            });
+          }
+        }
+      }
+      await this.revokePeerSockets(revocations, orgId);
+    }
 
     return json({ share: toShareRecord(saved, orgId, savedMembers, callerRole) });
   }
@@ -1255,8 +1575,21 @@ export class OrgRoom extends DurableObject<Env> {
 
     const updated = this.readShareRow(chatId)!;
     this.broadcastShareDelta(chatId, orgId, beforeRoles, updated, []);
-    const targets = [chatId, ...this.listChildIdsForRoot(chatId)];
+    const childIds = this.listChildIdsForRoot(chatId);
+    const targets = [chatId, ...childIds];
     await this.pushChatAclSync(targets, orgId, this.syncPayloadForShare(updated, []));
+    await this.revokePeerSockets(
+      [
+        {
+          ...(updated.host_device_id ? { deviceId: updated.host_device_id } : {}),
+          chatId,
+          childChatIds: childIds,
+          ownerUserId: updated.owner_user_id,
+          body: { chatId: updated.root_chat_id }
+        }
+      ],
+      orgId
+    );
 
     return json({ ok: true });
   }
@@ -1348,7 +1681,10 @@ export class OrgRoom extends DurableObject<Env> {
     const callerRole = this.resolveRoleForShareRow(saved, savedMembers, userId, isAdmin) ?? "owner";
 
     this.broadcastShareDelta(chatId, orgId, beforeRoles, saved, savedMembers);
-    if (notification) this.sendNotificationToUser(notification);
+    if (notification) {
+      this.sendNotificationToUser(notification);
+      this.dispatchSharePushNotifications(orgId, [notification]);
+    }
 
     const targets = [chatId, ...this.listChildIdsForRoot(chatId)];
     await this.pushChatAclSync(targets, orgId, this.syncPayloadForShare(saved, savedMembers));
@@ -1393,8 +1729,23 @@ export class OrgRoom extends DurableObject<Env> {
 
     this.broadcastShareDelta(chatId, orgId, beforeRoles, saved, savedMembers);
 
-    const targets = [chatId, ...this.listChildIdsForRoot(chatId)];
+    const childIds = this.listChildIdsForRoot(chatId);
+    const targets = [chatId, ...childIds];
     await this.pushChatAclSync(targets, orgId, this.syncPayloadForShare(saved, savedMembers));
+    const afterRole = this.resolveRoleForShareRow(saved, savedMembers, memberUserId, false);
+    if (afterRole === null || afterRole === "viewer") {
+      await this.revokePeerSockets(
+        [
+          {
+            ...(saved.host_device_id ? { deviceId: saved.host_device_id } : {}),
+            ...(afterRole === null ? { chatId, childChatIds: childIds } : {}),
+            ownerUserId: saved.owner_user_id,
+            body: { userId: memberUserId, chatId: saved.root_chat_id }
+          }
+        ],
+        orgId
+      );
+    }
 
     return json({ share: toShareRecord(saved, orgId, savedMembers, callerRole) });
   }

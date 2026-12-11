@@ -25,6 +25,8 @@ pub mod frame_type {
     pub const COMMENT_POST: u8 = 0x16;
     pub const COMMENT_EVENT: u8 = 0x17;
     pub const COMMENTS_SYNC: u8 = 0x18;
+    pub const DRIVER_CMD: u8 = 0x19;
+    pub const DRIVER_CMD_BROADCAST: u8 = 0x1a;
 }
 
 pub fn is_relay_frame(kind: u8) -> bool {
@@ -227,6 +229,48 @@ pub struct CommentsSyncPayload {
     pub comments: Vec<zeron_proto::SessionComment>,
     #[serde(default)]
     pub head_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DriverCmdHeader {
+    pub command_id: String,
+}
+
+pub fn parse_driver_cmd(frame: &WireFrame) -> Option<DriverCmdHeader> {
+    if frame.header.get("commandId").is_some()
+        && let Ok(parsed) = serde_json::from_value::<DriverCmdHeader>(frame.header.clone())
+        && !parsed.command_id.is_empty()
+    {
+        return Some(parsed);
+    }
+    if !frame.payload.is_empty()
+        && let Ok(parsed) = serde_json::from_slice::<DriverCmdHeader>(&frame.payload)
+        && !parsed.command_id.is_empty()
+    {
+        return Some(parsed);
+    }
+    None
+}
+
+pub fn parse_driver_cmd_broadcast(frame: &WireFrame) -> Option<zeron_proto::CommandAuthor> {
+    if frame.header.get("commandId").is_some()
+        && frame.header.get("authorUserId").is_some()
+        && let Ok(parsed) =
+            serde_json::from_value::<zeron_proto::CommandAuthor>(frame.header.clone())
+        && !parsed.command_id.is_empty()
+        && !parsed.author_user_id.is_empty()
+    {
+        return Some(parsed);
+    }
+    if !frame.payload.is_empty()
+        && let Ok(parsed) = serde_json::from_slice::<zeron_proto::CommandAuthor>(&frame.payload)
+        && !parsed.command_id.is_empty()
+        && !parsed.author_user_id.is_empty()
+    {
+        return Some(parsed);
+    }
+    None
 }
 
 pub fn parse_comment_event(frame: &WireFrame) -> Option<CommentEventPayload> {
@@ -441,5 +485,53 @@ mod tests {
         let parsed_sync = parse_comments_sync(&sync_frame).unwrap();
         assert_eq!(parsed_sync.head_seq, 4);
         assert_eq!(parsed_sync.comments, vec![comment]);
+    }
+
+    #[test]
+    fn driver_cmd_frames_parse_header_and_payload() {
+        let header_frame = decode(&encode(
+            frame_type::DRIVER_CMD,
+            &DriverCmdHeader {
+                command_id: "cmd-h".into(),
+            },
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_driver_cmd(&header_frame),
+            Some(DriverCmdHeader {
+                command_id: "cmd-h".into(),
+            })
+        );
+
+        let payload_frame = decode(&encode(
+            frame_type::DRIVER_CMD,
+            &serde_json::json!({}),
+            br#"{"commandId":"cmd-p"}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_driver_cmd(&payload_frame),
+            Some(DriverCmdHeader {
+                command_id: "cmd-p".into(),
+            })
+        );
+
+        let author = zeron_proto::CommandAuthor {
+            command_id: "cmd-1".into(),
+            author_user_id: "user-2".into(),
+            role: zeron_proto::ShareRole::Driver,
+            created_at: 1_700_000_000_000,
+        };
+        let b_header = decode(&encode(frame_type::DRIVER_CMD_BROADCAST, &author, &[])).unwrap();
+        assert_eq!(parse_driver_cmd_broadcast(&b_header), Some(author.clone()));
+
+        let b_payload = decode(&encode(
+            frame_type::DRIVER_CMD_BROADCAST,
+            &serde_json::json!({}),
+            &serde_json::to_vec(&author).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(parse_driver_cmd_broadcast(&b_payload), Some(author));
     }
 }

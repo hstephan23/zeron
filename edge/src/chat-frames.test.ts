@@ -111,4 +111,27 @@ describe("chat2 frame codec", () => {
     expect(decodedSync?.type).toBe(FRAME.commentsSync);
     expect(decodedSync?.header).toEqual({ headSeq: 1, afterSeq: 0, count: 1 });
   });
+
+  it("pins driverCmd/driverCmdBroadcast frame codes 0x19..0x1a outside the relay lane", () => {
+    expect(FRAME.driverCmd).toBe(0x19);
+    expect(FRAME.driverCmdBroadcast).toBe(0x1a);
+    expect(RELAY_FRAME_TYPES.has(FRAME.driverCmd)).toBe(false);
+    expect(RELAY_FRAME_TYPES.has(FRAME.driverCmdBroadcast)).toBe(false);
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const cmdFrame = decodeFrame(
+      encodeFrame(FRAME.driverCmd, {}, enc.encode(JSON.stringify({ commandId: "cmd-1" })))
+    );
+    expect(cmdFrame?.type).toBe(FRAME.driverCmd);
+    expect(JSON.parse(dec.decode(cmdFrame?.payload))).toEqual({ commandId: "cmd-1" });
+
+    const bcast = { commandId: "cmd-1", authorUserId: "user_drv", role: "driver", createdAt: 1700000000000 };
+    const bcastFrame = decodeFrame(
+      encodeFrame(FRAME.driverCmdBroadcast, bcast, enc.encode(JSON.stringify(bcast)))
+    );
+    expect(bcastFrame?.type).toBe(FRAME.driverCmdBroadcast);
+    expect(bcastFrame?.header).toEqual(bcast);
+    expect(JSON.parse(dec.decode(bcastFrame?.payload))).toEqual(bcast);
+  });
 });

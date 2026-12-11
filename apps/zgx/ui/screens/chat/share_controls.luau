@@ -80,6 +80,13 @@ local function open_notes_panel()
 	end
 end
 
+local function open_fork_modal(id: string)
+	local modal: any = boundary.load("@app/screens/chat/fork_modal")
+	if modal and modal.open_for then
+		modal.open_for(id)
+	end
+end
+
 function M.View(): Node
 	local popover_open = ui.use_state(false)
 	local busy = ui.use_state(false)
@@ -703,6 +710,37 @@ function M.View(): Node
 				}),
 			},
 		},
+		ui.show(function(): boolean
+			local id = chat_id:get()
+			if not id or id == "" then
+				return false
+			end
+			if share:get() ~= nil then
+				return true
+			end
+			local sess = chat_store.session:get()
+			return sess ~= nil and sess.id == id and sess.shared == true
+		end, ds.Button {
+			id = "share-fork-btn",
+			size = "sm",
+			tone = "secondary",
+			on_click = function()
+				local id = chat_id:peek()
+				if id and id ~= "" then
+					open_fork_modal(id)
+				end
+			end,
+			ui.row {
+				items = "center",
+				gap = "$space.1",
+				ds.Icon { name = "git-branch", size = 14 },
+				ui.text {
+					locale.t("multiplayer.fork.button"),
+					text_size = "$font.size.xs",
+					weight = "$font.weight.medium",
+				},
+			},
+		}),
 		ui.show(can_manage, function(): Node
 			local trigger = ds.Button {
 				id = "share-popover-trigger",

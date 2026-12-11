@@ -55,6 +55,7 @@ export const runnerRefusal = (auth: Verified, method: string, url: URL): string 
       return "runner tokens may only sync registry rows";
     case "preview":
       if (parts.length === 3 && parts[2] === "ws") return undefined;
+      if (parts.length === 4 && parts[1] === "chat" && parts[3] === "ws") return undefined;
       return "runner tokens cannot use this route";
     case "chat2":
     case "blob":

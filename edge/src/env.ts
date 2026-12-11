@@ -199,6 +199,9 @@ export const apnsConfig = (env: Env) =>
  * the caller's JWT. DOs trust it blindly — they are only reachable through
  * the Worker (design §2: "DO never sees an unauthenticated frame"). */
 export const AUTH_USER_HEADER = "x-zeron-auth-user";
+/** Internal Worker->DO user id header used alongside AUTH_USER_HEADER in
+ * session-scoped preview rooms; always stripped on external ingress. */
+export const USER_ID_HEADER = "x-zeron-user-id";
 /** Worker-controlled, like the user header: the caller's org, for a chat room
  * that has to ask the registry who hosts its chat. */
 export const AUTH_ORG_HEADER = "x-zeron-auth-org";
@@ -235,3 +238,11 @@ export const RUNNER_EPOCH_HEADER = "x-zeron-runner-epoch";
  * proved possession of its registered plugin key. DeviceRoom puts it on every
  * frame that client relays (`fromDevice`). Same strip-then-stamp discipline. */
 export const CALLER_DEVICE_HEADER = "x-zeron-caller-device";
+
+/** Internal Worker->DO header carrying a verified JSON `SharedPeerGrant` for
+ * non-owner DeviceRoom peer connections. Always stripped on external ingress. */
+export const PEER_GRANT_HEADER = "x-zeron-peer-grant";
+
+/** Internal Worker->DO header scoping a PreviewRoom connection to a single
+ * shared session `chatId`. Always stripped on external ingress. */
+export const PREVIEW_CHAT_ID_HEADER = "x-zeron-preview-chat-id";

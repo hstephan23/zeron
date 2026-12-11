@@ -4369,6 +4369,39 @@
       "frozen": "This shared session is frozen",
       "offline": "Unavailable while offline",
       "generic": "Could not update multiplayer state"
+    },
+    "author": {
+      "sent_by": "Sent by {name}"
+    },
+    "fork": {
+      "button": "Fork",
+      "modal_title": "Fork session",
+      "modal_body": "Create your own private copy of this conversation in a local project or Cloud sandbox.",
+      "target_label": "Fork target",
+      "target_local": "Local project",
+      "target_cloud": "Cloud",
+      "space_label": "Project",
+      "space_placeholder": "Choose a local project",
+      "space_required": "Choose a local project to fork into.",
+      "no_spaces_title": "No local projects",
+      "no_spaces_body": "Add a local project first or switch to Cloud to fork this session.",
+      "branch_label": "Branch (optional)",
+      "branch_placeholder": "e.g. feat/my-fork",
+      "create_worktree": "Create git worktree",
+      "create_worktree_desc": "Check out an isolated worktree in this project when a branch is specified.",
+      "repo_url_label": "Repository URL (optional)",
+      "repo_url_placeholder": "https://github.com/org/repo",
+      "title_label": "Session title (optional)",
+      "title_placeholder": "Defaults to a copy of the source title",
+      "at_message_note": "Forking transcript up to message {id}.",
+      "submit": "Fork session",
+      "busy": "Forking…",
+      "busy_detail": "Copying transcript and setting up target workspace…",
+      "error_title": "Couldn't fork session",
+      "error_not_found": "The source session could not be found.",
+      "error_invalid": "Check the target project or branch settings and try again.",
+      "error_outdated": "Update the engine before forking shared sessions.",
+      "error_generic": "Something went wrong while forking this session."
     }
   }
 }

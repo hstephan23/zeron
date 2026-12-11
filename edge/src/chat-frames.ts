@@ -27,7 +27,10 @@ export const FRAME = {
 
   commentPost: 0x16,
   commentEvent: 0x17,
-  commentsSync: 0x18
+  commentsSync: 0x18,
+
+  driverCmd: 0x19,
+  driverCmdBroadcast: 0x1a
 } as const;
 
 export const RELAY_FRAME_TYPES: ReadonlySet<number> = new Set([

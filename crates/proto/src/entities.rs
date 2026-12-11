@@ -1875,6 +1875,81 @@ pub struct OrgNotification {
     pub read_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SharedPeerGrant {
+    pub user_id: String,
+    pub org_id: String,
+    pub chat_id: String,
+    pub root_chat_id: String,
+    pub space_id: Option<String>,
+    pub role: ShareRole,
+    pub host_kind: SessionHostKind,
+    pub allow_file_write: bool,
+    pub allow_terminal: bool,
+    pub owner_only_approvals: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CommandAuthor {
+    pub command_id: String,
+    pub author_user_id: String,
+    pub role: ShareRole,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ForkOrigin {
+    pub source_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_message_id: Option<String>,
+    pub forked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_by_user_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ForkTarget {
+    #[serde(rename_all = "camelCase")]
+    LocalSpace {
+        space_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default)]
+        create_worktree: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Cloud {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkChatParams {
+    pub source_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_message_id: Option<String>,
+    pub target: ForkTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkChatResult {
+    pub chat_id: String,
+    pub chat: Chat,
+    pub forked_from: ForkOrigin,
+    pub copied_messages: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2609,5 +2684,115 @@ mod org_policy_tests {
         assert!(notif_json.get("readAt").is_none());
         let notif_decoded: OrgNotification = serde_json::from_value(notif_json).unwrap();
         assert_eq!(notif_decoded, notification);
+    }
+
+    #[test]
+    fn shared_peer_grant_command_author_and_fork_contracts_round_trip() {
+        let grant = SharedPeerGrant {
+            user_id: "u-driver".into(),
+            org_id: "org-1".into(),
+            chat_id: "chat-child".into(),
+            root_chat_id: "chat-root".into(),
+            space_id: Some("space-1".into()),
+            role: ShareRole::Driver,
+            host_kind: SessionHostKind::OrgCloud,
+            allow_file_write: true,
+            allow_terminal: false,
+            owner_only_approvals: true,
+        };
+        let grant_json = serde_json::to_value(&grant).unwrap();
+        assert_eq!(
+            grant_json,
+            serde_json::json!({
+                "userId": "u-driver",
+                "orgId": "org-1",
+                "chatId": "chat-child",
+                "rootChatId": "chat-root",
+                "spaceId": "space-1",
+                "role": "driver",
+                "hostKind": "org_cloud",
+                "allowFileWrite": true,
+                "allowTerminal": false,
+                "ownerOnlyApprovals": true,
+            })
+        );
+        assert_eq!(serde_json::from_value::<SharedPeerGrant>(grant_json).unwrap(), grant);
+
+        let partial_grant: SharedPeerGrant = serde_json::from_value(serde_json::json!({
+            "userId": "u-1",
+            "role": "owner",
+            "hostKind": "local",
+        }))
+        .unwrap();
+        assert_eq!(partial_grant.space_id, None);
+        assert_eq!(partial_grant.role, ShareRole::Owner);
+        assert_eq!(partial_grant.host_kind, SessionHostKind::Local);
+        assert!(!partial_grant.allow_file_write);
+        assert!(!partial_grant.allow_terminal);
+        assert!(!partial_grant.owner_only_approvals);
+
+        let author = CommandAuthor {
+            command_id: "cmd-1".into(),
+            author_user_id: "u-driver".into(),
+            role: ShareRole::Driver,
+            created_at: 1_700_000_004_000,
+        };
+        let author_json = serde_json::to_value(&author).unwrap();
+        assert_eq!(author_json["commandId"], "cmd-1");
+        assert_eq!(author_json["authorUserId"], "u-driver");
+        assert_eq!(author_json["role"], "driver");
+        assert_eq!(serde_json::from_value::<CommandAuthor>(author_json).unwrap(), author);
+
+        let origin = ForkOrigin {
+            source_chat_id: "chat-1".into(),
+            at_message_id: Some("msg-5".into()),
+            forked_at_ms: 1_700_000_005_000,
+            forked_by_user_id: Some("u-driver".into()),
+        };
+        let origin_json = serde_json::to_value(&origin).unwrap();
+        assert_eq!(origin_json["sourceChatId"], "chat-1");
+        assert_eq!(origin_json["atMessageId"], "msg-5");
+        assert_eq!(origin_json["forkedAtMs"], 1_700_000_005_000i64);
+        assert_eq!(origin_json["forkedByUserId"], "u-driver");
+        assert_eq!(serde_json::from_value::<ForkOrigin>(origin_json).unwrap(), origin);
+
+        let params = ForkChatParams {
+            source_chat_id: "chat-1".into(),
+            at_message_id: None,
+            target: ForkTarget::LocalSpace {
+                space_id: "space-2".into(),
+                branch: Some("feat/fork".into()),
+                create_worktree: true,
+            },
+            title: Some("Forked work".into()),
+        };
+        let params_json = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            params_json,
+            serde_json::json!({
+                "sourceChatId": "chat-1",
+                "target": {
+                    "kind": "localSpace",
+                    "spaceId": "space-2",
+                    "branch": "feat/fork",
+                    "createWorktree": true,
+                },
+                "title": "Forked work",
+            })
+        );
+        assert_eq!(serde_json::from_value::<ForkChatParams>(params_json).unwrap(), params);
+
+        let cloud_target: ForkTarget = serde_json::from_value(serde_json::json!({
+            "kind": "cloud",
+            "repoUrl": "https://github.com/org/repo"
+        }))
+        .unwrap();
+        assert_eq!(
+            cloud_target,
+            ForkTarget::Cloud {
+                repo_url: Some("https://github.com/org/repo".into()),
+                branch: None,
+            }
+        );
     }
 }

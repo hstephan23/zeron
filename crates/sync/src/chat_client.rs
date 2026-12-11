@@ -55,6 +55,7 @@ pub enum ChatEvent {
         head_seq: u64,
         comments: Vec<zeron_proto::SessionComment>,
     },
+    DriverCommand(zeron_proto::CommandAuthor),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +261,7 @@ struct Shared {
     presence: HashMap<(String, String), zeron_proto::PresenceMember>,
     comments: HashMap<String, zeron_proto::SessionComment>,
     comments_head_seq: u64,
+    command_authors: HashMap<String, zeron_proto::CommandAuthor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1211,6 +1213,28 @@ impl ChatClient {
                 comments,
             });
         }
+    }
+
+    pub fn send_driver_cmd(&self, command_id: &str) -> Result<(), SyncError> {
+        if self.is_read_only() {
+            return Err(SyncError::Refused("read-only".into()));
+        }
+        let header = wire::DriverCmdHeader {
+            command_id: command_id.to_string(),
+        };
+        let payload =
+            serde_json::to_vec(&header).map_err(|err| SyncError::Protocol(err.to_string()))?;
+        let frame = wire::encode(frame_type::DRIVER_CMD, &header, &payload);
+        self.ctrl_out.try_send(frame).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                SyncError::Protocol("outbound command author queue full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => SyncError::Closed,
+        })
+    }
+
+    pub fn command_author(&self, command_id: &str) -> Option<zeron_proto::CommandAuthor> {
+        lock(&self.shared).command_authors.get(command_id).cloned()
     }
 
     pub fn probe(&self) {
@@ -2654,6 +2678,14 @@ impl Actor {
                         head_seq: sync.head_seq,
                         comments: sync.comments,
                     });
+                }
+            }
+            frame_type::DRIVER_CMD_BROADCAST => {
+                if let Some(author) = wire::parse_driver_cmd_broadcast(&frame) {
+                    lock(&self.shared)
+                        .command_authors
+                        .insert(author.command_id.clone(), author.clone());
+                    let _ = self.events.send(ChatEvent::DriverCommand(author));
                 }
             }
             frame_type::ROWS_DONE => {

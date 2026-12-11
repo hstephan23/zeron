@@ -6,6 +6,7 @@ import { forward } from "./forward";
 import { json } from "./http";
 import { callOrgRoom } from "./org-room";
 import { runnerDeviceGate } from "./runner-access";
+import type { SharedPeerGrant } from "./share-types";
 import { userDirectoryStub } from "./user-directory";
 
 export const DEVICE_LINK_PREFIX = "zeron-device-link:v1:";
@@ -50,11 +51,13 @@ export const dialDeviceRoom = async (
   url: URL,
   deviceId: string,
   runnerEpoch?: number,
-  roomName = `d2/${deviceId}`
+  roomName = `d2/${deviceId}`,
+  peerGrant?: SharedPeerGrant
 ): Promise<Response> => {
   const role = url.searchParams.get("role") === "host" ? "host" : "client";
   const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
   const nudgeAck = role === "host" && url.searchParams.get("nudgeAck") === "1" ? "&nudgeAck=1" : "";
+  const chatQuery = peerGrant ? `&chatId=${encodeURIComponent(peerGrant.chatId)}` : "";
   const caller = role === "client" ? await callerDevice(env, auth, url, deviceId, connId) : undefined;
   return forward(
     env.DEVICE_ROOMS,
@@ -62,10 +65,11 @@ export const dialDeviceRoom = async (
     request,
     auth,
     "/ws",
-    `?role=${role}&connId=${encodeURIComponent(connId)}${nudgeAck}`,
+    `?role=${role}&connId=${encodeURIComponent(connId)}${nudgeAck}${chatQuery}`,
     undefined,
     caller,
-    runnerEpoch
+    runnerEpoch,
+    peerGrant ? { peerGrant } : undefined
   );
 };
 
@@ -113,9 +117,35 @@ export const handleDeviceRoute = async (
 
   if (!deviceId || !roomName || !action) return undefined;
 
+  let peerGrant: SharedPeerGrant | undefined;
   if (env.ORG_ROOMS && orgIdForCheck) {
     const chatIdParam = url.searchParams.get("chatId");
-    if (chatIdParam && ID_RE.test(chatIdParam)) {
+    const requestedRole = action === "ws" && url.searchParams.get("role") === "host" ? "host" : "client";
+    const blocked = await callOrgRoom(
+      env,
+      orgIdForCheck,
+      (room) => room.isDeviceBlockedForUser(deviceId!, auth.userId),
+      { safeToRetry: true }
+    );
+
+    if (action === "ws" && requestedRole === "host") {
+      if (blocked) return json({ error: "forbidden" }, 403);
+      if (chatIdParam && ID_RE.test(chatIdParam)) {
+        const detail = await callOrgRoom(
+          env,
+          orgIdForCheck,
+          (room) => room.resolveChatAccessDetail(chatIdParam, auth.userId),
+          { safeToRetry: true }
+        );
+        if (detail.revoked) return json({ error: "membership_revoked" }, 403);
+        if (detail.shareExists && (!detail.access || detail.access.role !== "owner")) {
+          return json({ error: "forbidden" }, 403);
+        }
+      }
+    } else if (action === "ws" && requestedRole === "client" && chatIdParam !== null) {
+      if (!ID_RE.test(chatIdParam)) {
+        return json({ error: "forbidden" }, 403);
+      }
       const detail = await callOrgRoom(
         env,
         orgIdForCheck,
@@ -123,24 +153,39 @@ export const handleDeviceRoute = async (
         { safeToRetry: true }
       );
       if (detail.revoked) return json({ error: "membership_revoked" }, 403);
-      if (detail.shareExists && !detail.access) return json({ error: "forbidden" }, 403);
-      if (detail.access?.role === "viewer") return json({ error: "forbidden" }, 403);
-      if (
-        action === "ws" &&
-        url.searchParams.get("role") === "host" &&
-        detail.access &&
-        detail.access.role !== "owner"
-      ) {
+      if (detail.shareExists) {
+        if (!detail.access || detail.access.role === "viewer" || detail.access.frozen) {
+          return json({ error: "forbidden" }, 403);
+        }
+        if (detail.access.ownerUserId !== auth.userId) {
+          const grant = await callOrgRoom(
+            env,
+            orgIdForCheck,
+            (room) => room.resolveDeviceAccess(deviceId!, auth.userId, chatIdParam),
+            { safeToRetry: true }
+          );
+          if (!grant) return json({ error: "forbidden" }, 403);
+          peerGrant = grant;
+        } else if (blocked) {
+          return json({ error: "forbidden" }, 403);
+        }
+      } else if (blocked) {
         return json({ error: "forbidden" }, 403);
       }
+    } else {
+      if (chatIdParam && ID_RE.test(chatIdParam)) {
+        const detail = await callOrgRoom(
+          env,
+          orgIdForCheck,
+          (room) => room.resolveChatAccessDetail(chatIdParam, auth.userId),
+          { safeToRetry: true }
+        );
+        if (detail.revoked) return json({ error: "membership_revoked" }, 403);
+        if (detail.shareExists && !detail.access) return json({ error: "forbidden" }, 403);
+        if (detail.access?.role === "viewer") return json({ error: "forbidden" }, 403);
+      }
+      if (blocked) return json({ error: "forbidden" }, 403);
     }
-    const blocked = await callOrgRoom(
-      env,
-      orgIdForCheck,
-      (room) => room.isDeviceBlockedForUser(deviceId!, auth.userId),
-      { safeToRetry: true }
-    );
-    if (blocked) return json({ error: "forbidden" }, 403);
   }
 
   let runnerEpoch: number | undefined;
@@ -154,7 +199,7 @@ export const handleDeviceRoute = async (
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return json({ error: "expected websocket" }, 426);
     }
-    return dialDeviceRoom(env, auth, request, url, deviceId, runnerEpoch, roomName);
+    return dialDeviceRoom(env, auth, request, url, deviceId, runnerEpoch, roomName, peerGrant);
   }
   if (action === "sidecar" && sub && !extra && SIDECAR_RE.test(sub)) {
     return forward(env.DEVICE_ROOMS, roomName, request, auth, `/sidecar/${sub}`, "");
