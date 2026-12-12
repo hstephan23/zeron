@@ -22,6 +22,7 @@ pub mod capabilities {
     pub const MULTIPLAYER_V1: &str = "multiplayer-v1";
     pub const SESSION_COMMENTS_V1: &str = "session-comments-v1";
     pub const SESSION_FORK_V1: &str = "session-fork-v1";
+    pub const ORG_CLOUD_V1: &str = "org-cloud-v1";
 
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
@@ -42,6 +43,7 @@ pub mod capabilities {
         MULTIPLAYER_V1,
         SESSION_COMMENTS_V1,
         SESSION_FORK_V1,
+        ORG_CLOUD_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -181,6 +183,7 @@ mod tests {
                     "multiplayer-v1",
                     "session-comments-v1",
                     "session-fork-v1",
+                    "org-cloud-v1",
                     "voice-client-media-v1"
                 ],
             })

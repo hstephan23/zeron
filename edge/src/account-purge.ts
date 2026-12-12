@@ -16,7 +16,7 @@
 
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { forgetCard } from "./card-cache";
-import { cloudAccountName } from "./cloud/policy";
+import { ORG_CLOUD_USER_ID, cloudAccountName, orgCloudAccountName } from "./cloud/policy";
 import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
 import { deletePrefix, PURGE_INVENTORY_PATH, PURGE_PATH } from "./room-purge";
 import { userDirectoryStub, type AccountDeletionSource } from "./user-directory";
@@ -62,6 +62,7 @@ type PurgeEnv = Pick<
   | "REGISTRY_ROOMS"
   | "ORG_ROOMS"
   | "CLOUD_ACCOUNTS"
+  | "ORG_CLOUD_ACCOUNTS"
   | "USER_DIRECTORY"
   | "VAULT"
   | "BLOBS"
@@ -335,6 +336,25 @@ export const startAccountPurge = async (
   return { deletionId };
 };
 
+export const destroyOrgCloud = async (env: PurgeEnv, orgId: string): Promise<number> => {
+  const ns = env.ORG_CLOUD_ACCOUNTS;
+  if (!ns) return 0;
+  const stub = ns.get(ns.idFromName(orgCloudAccountName(orgId)));
+  const caller = { orgId, userId: ORG_CLOUD_USER_ID };
+  const destroyed = await stub.destroy(caller);
+  if (!destroyed.ok && destroyed.status !== 403) {
+    throw new Error(`deleting Org Cloud failed: ${destroyed.message}`);
+  }
+  return (await stub.forgetPersonalData(caller)).sessionsLeft;
+};
+
+export const purgeOrgVault = async (env: PurgeEnv, orgId: string): Promise<number> => {
+  if (!env.VAULT) return 0;
+  const result = await env.VAULT.purgeOrg(orgId);
+  if (!result.ok) throw new Error(`org vault purge failed: ${result.error}: ${result.message}`);
+  return result.value.pendingRevocations;
+};
+
 export interface OrgPurgeReport {
   readonly orgId: string;
   readonly orgRoomPurged: boolean;
@@ -342,6 +362,8 @@ export interface OrgPurgeReport {
   readonly chats: number;
   readonly devices: number;
   readonly cloudSessionsLeft: number;
+  readonly orgCloudSessionsLeft: number;
+  readonly vaultPendingRevocations: number;
 }
 
 export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
@@ -355,6 +377,13 @@ export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
       await stub.purgeOrg();
       return true;
     });
+
+    let orgCloudSessionsLeft = await step.do("org-cloud", STEP, () => destroyOrgCloud(env, orgId));
+    for (let round = 1; orgCloudSessionsLeft > 0 && round <= CLOUD_WAIT_ROUNDS; round++) {
+      const waitDelay = round === 1 ? "2 seconds" : round === 2 ? "5 seconds" : "30 seconds";
+      await step.sleep(`org-cloud-wait-${round}`, waitDelay);
+      orgCloudSessionsLeft = await step.do(`org-cloud-${round}`, STEP, () => destroyOrgCloud(env, orgId));
+    }
 
     const memberUserIds = await step.do("members", STEP, async () => {
       const known = (await userDirectoryStub(env)?.orgMemberIds(orgId)) ?? [];
@@ -392,13 +421,17 @@ export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
       });
     }
 
+    const vaultPendingRevocations = await step.do("org-vault", STEP, () => purgeOrgVault(env, orgId));
+
     return {
       orgId,
       orgRoomPurged,
       membersProcessed: memberUserIds.length,
       chats,
       devices,
-      cloudSessionsLeft
+      cloudSessionsLeft,
+      orgCloudSessionsLeft,
+      vaultPendingRevocations
     };
   }
 }

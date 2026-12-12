@@ -313,6 +313,14 @@ fn map_rpc_error(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("unknown method") {
         "outdated".to_string()
+    } else if lower.contains("member_spend_cap_exceeded") {
+        "member_spend_cap_exceeded".to_string()
+    } else if lower.contains("org_cloud_disabled") {
+        "org_cloud_disabled".to_string()
+    } else if lower.contains("local_vault_leases_disabled") {
+        "local_vault_leases_disabled".to_string()
+    } else if lower.contains("membership_revoked") {
+        "membership_revoked".to_string()
     } else if lower.contains("frozen") {
         "frozen".to_string()
     } else if lower.contains("policy") {
@@ -1222,11 +1230,16 @@ fn build_fork_chat_params(args: &Value) -> Result<Json, String> {
         "cloud" => {
             let repo_url = str_field(target_val, "repo_url", "repoUrl");
             let branch = str_field(target_val, "branch", "branch");
-            json!({
+            let scope = str_field(target_val, "scope", "scope");
+            let mut obj = json!({
                 "kind": "cloud",
                 "repoUrl": repo_url,
                 "branch": branch,
-            })
+            });
+            if let Some(s) = scope.filter(|s| matches!(s.as_str(), "personal" | "org")) {
+                obj["scope"] = Json::from(s);
+            }
+            obj
         }
         _ => return Err("invalid".to_string()),
     };
@@ -2066,5 +2079,25 @@ mod tests {
         let origin = val.field("forked_from").expect("forked_from record");
         assert_eq!(origin.field("sourceChatId").map(text).as_deref(), Some("c_shared_1"));
         assert_eq!(origin.field("atMessageId").map(text).as_deref(), Some("m_42"));
+    }
+
+    #[test]
+    fn fork_chat_cloud_scope_and_m4_errors_map_cleanly() {
+        let params = build_fork_chat_params(&Value::record([
+            ("source_chat_id", Value::from("sh_org_1")),
+            ("target", Value::record([
+                ("kind", Value::from("cloud")),
+                ("repo_url", Value::from("https://github.com/acme/atlas")),
+                ("branch", Value::from("main")),
+                ("scope", Value::from("org")),
+            ])),
+        ]))
+        .expect("valid scoped fork");
+        assert_eq!(params["target"]["kind"], "cloud");
+        assert_eq!(params["target"]["scope"], "org");
+
+        assert_eq!(map_fork_error("member_spend_cap_exceeded: over monthly cap"), "member_spend_cap_exceeded");
+        assert_eq!(map_fork_error("org_cloud_disabled"), "org_cloud_disabled");
+        assert_eq!(map_fork_error("membership_revoked"), "membership_revoked");
     }
 }

@@ -1704,6 +1704,36 @@
         "description": "Hide {name}'s own MCP servers and connectors, so it uses the ones in Settings → MCP without duplicates or extra tokens.",
         "unavailable": "{name} can't hide its own MCP servers, so it keeps them beside Zeron's.",
         "terms": "mcp servers connectors built-in duplicates tokens chatgpt apps claude.ai own hide"
+      },
+      "org_vault": {
+        "title": "Org Vault",
+        "description": "Shared API keys, Org GitHub access, and short-lived local device leases for your organization.",
+        "refresh": "Refresh Org Vault",
+        "member_readonly": "View only — only organization admins can configure shared Org Vault keys or GitHub connections.",
+        "failed_title": "Couldn't load Org Vault",
+        "key_configured": "Configured in Org Vault",
+        "key_missing": "Not configured",
+        "connected": "Connected",
+        "set_key": "Set key",
+        "update_key": "Update key",
+        "remove_key": "Remove",
+        "key_dialog_title": "Set {provider} org API key",
+        "key_dialog_body": "This key is stored in the organization vault and shared with authorized Org Cloud sessions and enrolled devices.",
+        "key_field_label": "API key",
+        "key_field_placeholder": "Paste API key",
+        "github_connected": "Connected as {account}",
+        "github_missing": "Not connected",
+        "leases_label": "Allow local org credential leases",
+        "leases_description": "Let members enroll their personal devices to pull short-lived leases from Org Vault.",
+        "leases_on": "Allowed",
+        "leases_off": "Disabled",
+        "enroll_label": "This device",
+        "enroll_description": "Enroll this computer to request short-lived Org Vault credential leases.",
+        "enrolled_hint": "This computer is enrolled for short-lived Org Vault credential leases.",
+        "leases_disabled_hint": "Enable local org credential leases above before enrolling this computer.",
+        "enrolled": "Enrolled",
+        "enroll": "Enroll device",
+        "reenroll": "Re-enroll"
       }
     },
     "devices": {
@@ -1854,7 +1884,25 @@
       "name_member": "Only an admin can rename it.",
       "everyone_in": "Everyone in {org}, and what they can do here.",
       "everyone": "Everyone in your organization.",
-      "find": "Find someone"
+      "find": "Find someone",
+      "org_cloud": {
+        "title": "Org Cloud usage & spend caps",
+        "description": "Track monthly Org Cloud usage by member and enforce per-member monthly credit limits.",
+        "refresh": "Refresh Org Cloud usage",
+        "total_credits": "{credits} credits used this month",
+        "loading": "Loading Org Cloud usage…",
+        "default_cap": "Default monthly cap: {cap} credits",
+        "no_default_cap": "No organization-wide per-member monthly cap",
+        "member_zero": "0 credits this month",
+        "member_with_cap": "{used} / {cap} credits · {sessions} sessions",
+        "member_no_cap": "{used} credits · {sessions} sessions · no individual cap",
+        "cap_exceeded": "Cap exceeded",
+        "set_cap": "Set cap",
+        "cap_dialog_title": "Monthly credit cap for {name}",
+        "cap_dialog_body": "Limit how many Org Cloud credits this member can use each month. Leave blank to remove the override.",
+        "cap_field_label": "Monthly credit cap",
+        "cap_field_placeholder": "e.g. 500 (blank to clear)"
+      }
     },
     "about": {
       "title": "About & updates",
@@ -2080,6 +2128,16 @@
           "title": "Finish signing in to confirm",
           "body": "Confirm it's you in the browser window that just opened — {org} will be deleted once you do."
         }
+      },
+      "org_cloud_enabled": {
+        "label": "Enable Org Cloud",
+        "description": "Allow members to launch Org Cloud sessions billed to the organization."
+      },
+      "org_cloud_member_cap": {
+        "label": "Default member monthly credit cap",
+        "description": "Default monthly Org Cloud credit limit per member unless overridden in Members.",
+        "placeholder": "Unlimited",
+        "clear": "Clear"
       }
     },
     "cloud": {
@@ -2161,6 +2219,31 @@
         "terms": "reach access devices isolated isolate remote commands security",
         "description": "Whether new Cloud chats work with your other devices — their chats, and commands on them — or stay on their own machine. You can change it for each chat from its composer.",
         "failed": "Couldn't change what new Cloud chats reach. Try again in a moment."
+      },
+      "tabs": {
+        "personal": "Personal Cloud",
+        "org": "Org Cloud"
+      },
+      "org": {
+        "overview_title": "Org Cloud",
+        "overview_description": "Run agent sandboxes billed to your organization using shared org credentials and repositories.",
+        "named": "{org} Cloud",
+        "enabled": "Enabled",
+        "disabled": "Disabled",
+        "enable": "Enable Org Cloud",
+        "disable": "Disable Org Cloud",
+        "disable_confirm_title": "Disable Org Cloud?",
+        "disable_confirm_body": "Members will no longer be able to launch new Org Cloud sessions. Existing stopped sessions may be cleaned up.",
+        "disabled_hint": "Turn on Org Cloud so members can launch shared organization sandboxes.",
+        "disabled_member_hint": "Org Cloud is disabled. Ask an organization admin to enable it.",
+        "enabled_hint": "Org Cloud is active for this organization.",
+        "member_spend_summary": "Your monthly usage: {used} / {cap} credits",
+        "credits_summary": "Organization balance: {credits}",
+        "member_readonly": "View only — only organization admins can change Org Cloud settings.",
+        "github_description": "Connect an Org GitHub App so Org Cloud sandboxes can clone and push organization repositories.",
+        "github_member_readonly": "Ask an organization admin to connect or manage the Org GitHub App.",
+        "member_usage_title": "Member usage",
+        "member_usage_description": "Monthly Org Cloud credit consumption across organization members."
       }
     },
     "billing": {
@@ -2226,6 +2309,9 @@
       "pending": {
         "title": "Finish in your browser",
         "body": "This page updates when it's done."
+      },
+      "org": {
+        "member_readonly": "Only organization admins can change plans or purchase Org Cloud credits."
       }
     },
     "profile": {
@@ -3310,7 +3396,10 @@
       "blocked": {
         "project_gone": "That project is no longer there. Pick another, or none.",
         "cloud_needs_project": "Cloud chats work in a project. Pick one Cloud can open."
-      }
+      },
+      "personal_cloud": "Personal Cloud",
+      "org_cloud": "Org Cloud",
+      "org_cloud_named": "{org} Cloud"
     },
     "composer": {
       "account_not_switched": "Couldn't switch accounts",
@@ -3762,6 +3851,19 @@
     },
     "cloud": {
       "reach_not_changed": "Couldn't change what this Cloud chat reaches."
+    },
+    "org_cloud": {
+      "cap_update_failed": "Couldn't update spend cap",
+      "errors": {
+        "cap_exceeded": "You've reached your monthly Org Cloud spend limit.",
+        "disabled": "Org Cloud is not enabled for this organization.",
+        "leases_disabled": "Local org credential leases are disabled by your organization.",
+        "membership_revoked": "Your organization membership was revoked.",
+        "forbidden": "Only organization admins can perform this action.",
+        "offline": "Not available while offline.",
+        "stale": "Organization changed. Please try again.",
+        "outdated": "Update Zeron Engine to use this Org Cloud feature."
+      }
     }
   },
   "plugins": {
@@ -4409,7 +4511,9 @@
       "error_not_found": "The source session could not be found.",
       "error_invalid": "Check the target project or branch settings and try again.",
       "error_outdated": "Update the engine before forking shared sessions.",
-      "error_generic": "Something went wrong while forking this session."
+      "error_generic": "Something went wrong while forking this session.",
+      "cloud_scope_label": "Cloud environment",
+      "scope_personal": "Personal Cloud"
     }
   }
 }

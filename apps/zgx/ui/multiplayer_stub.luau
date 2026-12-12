@@ -470,6 +470,7 @@ mp.fork_chat = function(params: multiplayer.ForkChatParams): any
 		then target.repo_url
 		elseif target.repoUrl and target.repoUrl ~= "" then target.repoUrl
 		else nil
+	local scope = if target.scope == "personal" or target.scope == "org" then target.scope else nil
 	local at_message_id = if params.at_message_id and params.at_message_id ~= ""
 		then params.at_message_id
 		elseif params.atMessageId and params.atMessageId ~= "" then params.atMessageId
@@ -478,6 +479,8 @@ mp.fork_chat = function(params: multiplayer.ForkChatParams): any
 
 	if is_local then
 		log(`multiplayer.fork_chat:{source_chat_id}:local:{space_id or ""}:{branch or ""}:{tostring(create_worktree)}`)
+	elseif scope then
+		log(`multiplayer.fork_chat:{source_chat_id}:cloud:{repo_url or ""}:{branch or ""}:{scope}`)
 	else
 		log(`multiplayer.fork_chat:{source_chat_id}:cloud:{repo_url or ""}:{branch or ""}`)
 	end
@@ -519,7 +522,7 @@ mp.fork_chat = function(params: multiplayer.ForkChatParams): any
 			title = title,
 			target = if is_local
 				then { kind = "localSpace", spaceId = space_id, branch = branch, createWorktree = create_worktree }
-				else { kind = "cloud", repoUrl = repo_url, branch = branch },
+				else { kind = "cloud", repoUrl = repo_url, branch = branch, scope = scope },
 		}
 		forks_log:push(req_entry)
 

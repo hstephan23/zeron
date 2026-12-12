@@ -123,4 +123,32 @@ describe("runner policy", () => {
       expect(refused(runner, method!, path!), `${method} ${path}`).toBe(false);
     }
   });
+
+  it("enforces org cloud and org vault runner routes only for org-cloud-* devices", () => {
+    const orgRunner: Verified = { userId: "u", orgId: "o", kind: "runner", deviceId: "org-cloud-1" };
+    for (const [method, path] of [
+      ["POST", "/cloud/org/o/sessions"],
+      ["DELETE", "/cloud/org/o/sessions/c1"],
+      ["POST", "/cloud/org/o/sessions/c1/wake"],
+      ["POST", "/cloud/org/o/sessions/c1/sleep"],
+      ["POST", "/vault/org/o/grant"],
+      ["POST", "/vault/org/o/grants"],
+      ["GET", "/vault/org/o/connections"],
+      ["POST", "/vault/org/o/connections/grant"],
+      ["POST", "/vault/org/o/connections/grants"]
+    ]) {
+      expect(refused(orgRunner, method!, path!), `orgRunner ${method} ${path}`).toBe(false);
+      expect(refused(runner, method!, path!), `personal runner ${method} ${path}`).toBe(true);
+    }
+    for (const [method, path] of [
+      ["GET", "/cloud/org/o"],
+      ["POST", "/cloud/org/o/enable"],
+      ["POST", "/cloud/org/o/billing/checkout"],
+      ["PUT", "/cloud/org/o/members/u/cap"],
+      ["PUT", "/vault/org/o/credentials/codex"],
+      ["POST", "/vault/org/o/devices/enroll"]
+    ]) {
+      expect(refused(orgRunner, method!, path!), `orgRunner admin ${method} ${path}`).toBe(true);
+    }
+  });
 });

@@ -248,6 +248,9 @@ pub mod methods {
     pub const GITHUB_ACCOUNT_ACTIVATE: &str = "GithubAccountActivate";
     pub const LIST_GITHUB_REPOS: &str = "ListGithubRepos";
     pub const LIST_CLOUD_BRANCHES: &str = "ListCloudBranches";
+    pub const ORG_CLOUD_MEMBER_USAGE: &str = "OrgCloudMemberUsage";
+    pub const ORG_CLOUD_SET_MEMBER_CAP: &str = "OrgCloudSetMemberCap";
+    pub const ORG_VAULT_ENROLL_DEVICE: &str = "OrgVaultEnrollDevice";
 
     pub const LIST_PLUGINS: &str = "ListPlugins";
     pub const WATCH_PLUGINS: &str = "WatchPlugins";
@@ -378,6 +381,9 @@ pub fn local_only(method: &str) -> bool {
             | methods::EXPORT_PLUGIN
             | methods::CLOUD_SET_REACH
             | methods::CLOUD_SESSION_SET_REACH
+            | methods::ORG_CLOUD_MEMBER_USAGE
+            | methods::ORG_CLOUD_SET_MEMBER_CAP
+            | methods::ORG_VAULT_ENROLL_DEVICE
             | methods::UPSERT_MCP_SERVER
             | methods::SET_MCP_SERVER_ENABLED
             | methods::DELETE_MCP_SERVER
@@ -393,6 +399,45 @@ pub fn local_only(method: &str) -> bool {
 
 pub fn peer_refused(method: &str, params: &serde_json::Value) -> bool {
     if local_only(method) {
+        return true;
+    }
+    if params.get("scope").and_then(|v| v.as_str()) == Some("org")
+        && matches!(
+            method,
+            methods::CLOUD_STATUS
+                | methods::CLOUD_ENABLE
+                | methods::CLOUD_DELETE
+                | methods::CLOUD_SESSIONS
+                | methods::CLOUD_SET_MACHINE
+                | methods::CLOUD_SESSION_WAKE
+                | methods::CLOUD_SESSION_SLEEP
+                | methods::CLOUD_SESSION_RETRY
+                | methods::CLOUD_SESSION_DELETE
+                | methods::CLOUD_USAGE
+                | methods::BILLING_STATUS
+                | methods::BILLING_CHECKOUT
+                | methods::BILLING_PORTAL
+                | methods::VAULT_STATUS
+                | methods::VAULT_CONNECT_CODEX
+                | methods::VAULT_CONNECT_CLAUDE
+                | methods::VAULT_PUT_API_KEY
+                | methods::VAULT_AUTHORIZE
+                | methods::VAULT_DISCONNECT
+                | methods::VAULT_REVOKE_DEVICE
+                | methods::GITHUB_CONNECT_START
+                | methods::GITHUB_CONNECT_POLL
+                | methods::GITHUB_ACCOUNTS
+                | methods::GITHUB_ACCOUNT_FORGET
+                | methods::GITHUB_ACCOUNT_ACTIVATE
+                | methods::LIST_GITHUB_REPOS
+                | methods::LIST_CLOUD_BRANCHES
+                | methods::LIST_AGENT_ACCOUNTS
+                | methods::ACTIVATE_AGENT_ACCOUNT
+                | methods::FORGET_AGENT_ACCOUNT
+                | methods::RENAME_AGENT_ACCOUNT
+                | methods::START_AGENT_LOGIN
+        )
+    {
         return true;
     }
     match method {
@@ -1111,6 +1156,23 @@ mod tests {
         assert!(peer_refused(methods::SIGN_PLUGIN, &serde_json::json!({})));
         assert!(peer_refused(methods::DELETE_ACCOUNT, &serde_json::json!({})));
         assert!(peer_refused(methods::DELETE_ORG, &serde_json::json!({})));
+        for method in [
+            methods::ORG_CLOUD_MEMBER_USAGE,
+            methods::ORG_CLOUD_SET_MEMBER_CAP,
+            methods::ORG_VAULT_ENROLL_DEVICE,
+        ] {
+            assert!(local_only(method), "{method}");
+            assert!(peer_refused(method, &serde_json::json!({})), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+        assert!(peer_refused(
+            methods::BILLING_STATUS,
+            &serde_json::json!({"scope": "org"})
+        ));
+        assert!(!peer_refused(
+            methods::BILLING_STATUS,
+            &serde_json::json!({"scope": "personal"})
+        ));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 --!strict
 
 local auth = require("@account/auth")
+local cloud = require("@account/cloud")
 local multiplayer = require("@account/multiplayer")
+local org_cloud = require("@account/org_cloud")
 local sessions = require("@account/sessions")
 local chat_store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
@@ -12,12 +14,14 @@ local locale = require("@ds/locale")
 local M = {}
 
 export type TargetKind = "local_space" | "cloud"
+export type CloudScope = "personal" | "org"
 
 local modal_used = ui.shared("chat.fork_modal_used", false)
 local open = ui.state("chat_fork_modal_open", false)
 local source_chat_id = ui.state("chat_fork_source_chat_id", "")
 local at_message_id = ui.state("chat_fork_at_message_id", nil :: string?)
 local target_kind = ui.state("chat_fork_target_kind", "local_space" :: TargetKind)
+local cloud_scope = ui.state("chat_fork_cloud_scope", "personal" :: CloudScope)
 local space_id = ui.state("chat_fork_space_id", nil :: string?)
 local local_branch = ui.state("chat_fork_local_branch", "")
 local create_worktree = ui.state("chat_fork_create_worktree", false)
@@ -63,6 +67,14 @@ local function error_message(err: any): string
 		return locale.s("multiplayer.error.stale")
 	elseif s == "outdated" then
 		return locale.s("multiplayer.fork.error_outdated")
+	elseif s == "member_spend_cap_exceeded" then
+		return locale.s("account.org_cloud.errors.cap_exceeded")
+	elseif s == "org_cloud_disabled" then
+		return locale.s("account.org_cloud.errors.disabled")
+	elseif s == "local_vault_leases_disabled" then
+		return locale.s("account.org_cloud.errors.leases_disabled")
+	elseif s == "membership_revoked" then
+		return locale.s("account.org_cloud.errors.membership_revoked")
 	elseif string.find(s, " ", 1, true) then
 		return s
 	end
@@ -101,11 +113,19 @@ function M.open_for(chat_id: string, msg_id: string?)
 	request_seq += 1
 	open_org = if type(acc) == "table" then acc.organization_id else nil
 	open_signed_in = type(acc) == "table" and acc.state == "signed_in"
+	local default_scope: CloudScope = if (
+			(share and share.host_kind == "org_cloud")
+			or (sess and sess.id == chat_id and cloud.is_org_device((sess :: any).device))
+			or (org_cloud.on() and not cloud.on())
+		) and org_cloud.on()
+		then "org"
+		else "personal"
 
 	ui.batch(function()
 		source_chat_id:set(chat_id)
 		at_message_id:set(if msg_id and msg_id ~= "" then msg_id else nil)
 		target_kind:set(if #projects > 0 then "local_space" else "cloud")
+		cloud_scope:set(default_scope)
 		space_id:set(default_space)
 		local_branch:set("")
 		create_worktree:set(false)
@@ -177,6 +197,9 @@ function M.Modal(): Node
 			local sp = space_id:get()
 			return sp ~= nil and sp ~= ""
 		end
+		if (org_cloud.on() or org_cloud.offered()) and cloud_scope:get() == "org" then
+			return org_cloud.on() and not org_cloud.cap_exceeded()
+		end
 		return true
 	end
 
@@ -206,10 +229,12 @@ function M.Modal(): Node
 		else
 			local repo = trim(cloud_repo:peek())
 			local br = trim(cloud_branch:peek())
+			local chosen_scope: CloudScope? = if org_cloud.on() or org_cloud.offered() then cloud_scope:peek() else nil
 			target = {
 				kind = "cloud",
 				repo_url = if repo ~= "" then repo else nil,
 				branch = if br ~= "" then br else nil,
+				scope = chosen_scope,
 			}
 		end
 		local title = trim(title_draft:peek())
@@ -360,6 +385,47 @@ function M.Modal(): Node
 					id = "fork-cloud-fields",
 					w_full = true,
 					gap = "$space.3",
+					ui.show(function(): boolean
+						return org_cloud.on() or org_cloud.offered()
+					end, ui.column {
+						id = "fork-cloud-scope-field",
+						w_full = true,
+						gap = "$space.2",
+						ds.Segmented {
+							id = "fork-cloud-scope-segmented",
+							value = cloud_scope,
+							fill = true,
+							label = locale.t("multiplayer.fork.cloud_scope_label"),
+							options = {
+								{ value = "personal", label = locale.t("multiplayer.fork.scope_personal") },
+								{
+									value = "org",
+									label = function(): string
+										local name = org_cloud.org_name()
+										if name then
+											return locale.s("chat.where.org_cloud_named", { org = name })
+										end
+										return locale.s("chat.where.org_cloud")
+									end,
+								},
+							},
+						},
+						ui.show(function(): boolean
+							return cloud_scope:get() == "org" and (org_cloud.cap_exceeded() or not org_cloud.on())
+						end, ui.div {
+							id = "fork-org-cloud-notice",
+							w_full = true,
+							ds.Callout {
+								tone = "warning",
+								title = function(): string
+									if org_cloud.cap_exceeded() then
+										return locale.s("account.org_cloud.errors.cap_exceeded")
+									end
+									return locale.s("account.org_cloud.errors.disabled")
+								end,
+							},
+						}),
+					}),
 					ui.column {
 						id = "fork-cloud-repo-field",
 						w_full = true,

@@ -322,7 +322,17 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("account.update_org_policies", move |args| {
         let a = a.clone();
         let id = org_arg(&args);
-        let patch = args.field("policies").map(crate::plugins::value_json).unwrap_or_else(|| json!({}));
+        let mut patch = args.field("policies").map(crate::plugins::value_json).unwrap_or_else(|| json!({}));
+        if let Some(Value::List(clear)) = args.field("clear")
+            && let Some(obj) = patch.as_object_mut()
+        {
+            for key in clear.iter() {
+                let k = text(key);
+                if !k.is_empty() {
+                    obj.insert(k, Json::Null);
+                }
+            }
+        }
         { let allowed = crate::plugins::preview::refuse("account.update_org_policies"); async move { allowed?; a.update_org_policies(id, patch).await.map_err(String::from) } }
     });
     let a = auth.clone();

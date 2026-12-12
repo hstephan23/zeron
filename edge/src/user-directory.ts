@@ -564,6 +564,11 @@ export class UserDirectory extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE plugin_keys SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", Date.now(), user.id);
     this.ctx.storage.sql.exec("DELETE FROM step_ups WHERE user_id = ?", user.id);
     this.ctx.storage.sql.exec(
+      "UPDATE organization_memberships SET status = 'inactive', deleted_at = COALESCE(deleted_at, ?) WHERE user_id = ? AND deleted_at IS NULL",
+      deletedAt,
+      user.id
+    );
+    this.ctx.storage.sql.exec(
       `INSERT INTO users (user_id, created_at, updated_at, deleted_at, recorded_at, user_number)
        VALUES (?, ?, ?, ?, ?, ${NEXT_USER_NUMBER})
        ON CONFLICT (user_id) DO UPDATE SET
@@ -1278,6 +1283,40 @@ export class UserDirectory extends DurableObject<Env> {
       ...this.ctx.storage.sql.exec("SELECT DISTINCT user_id FROM organization_memberships WHERE org_id = ?", orgId)
     ].map((row) => row.user_id as string);
   }
+
+  activeOrgAdmins(orgId: string): string[] {
+    return [
+      ...this.ctx.storage.sql.exec(
+        `SELECT DISTINCT m.user_id FROM organization_memberships m
+         LEFT JOIN users u ON u.user_id = m.user_id
+         WHERE m.org_id = ? AND m.role = 'admin' AND m.status = 'active' AND m.deleted_at IS NULL
+           AND (u.user_id IS NULL OR u.deleted_at IS NULL)
+         ORDER BY m.created_at ASC, m.membership_id ASC`,
+        orgId
+      )
+    ].map((row) => row.user_id as string);
+  }
+
+  activeOrgMembers(orgId: string): string[] {
+    return [
+      ...this.ctx.storage.sql.exec(
+        `SELECT DISTINCT m.user_id FROM organization_memberships m
+         LEFT JOIN users u ON u.user_id = m.user_id
+         WHERE m.org_id = ? AND m.status = 'active' AND m.deleted_at IS NULL
+           AND (u.user_id IS NULL OR u.deleted_at IS NULL)
+         ORDER BY m.created_at ASC, m.membership_id ASC`,
+        orgId
+      )
+    ].map((row) => row.user_id as string);
+  }
+
+  markUserMembershipsDeleted(userId: string, deletedAt: string): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE organization_memberships SET status = 'inactive', deleted_at = COALESCE(deleted_at, ?) WHERE user_id = ? AND deleted_at IS NULL",
+      deletedAt,
+      userId
+    );
+  }
 }
 
 export const userDirectoryStub = (env: Pick<Env, "USER_DIRECTORY">) =>
@@ -1667,11 +1706,15 @@ export const handleUserDirectoryRoute = async (
       if (!user) return jsonError(400, "bad_request", "Event data must be a WorkOS user.");
       if (event.event !== "user.deleted") return apply(() => directory.upsert(user));
       return apply(async () => {
+        const orgIds = await directory.knownOrgIds(user.id);
         const photoKey = await directory.photoKey(user.id);
         const images = await directory.takeImages(user.id);
         const username = await directory.remove(user, deletedAt);
         if (username) await forgetCard(username);
         await deleteUserBlobs(env, user.id, photoKey, images);
+        for (const orgId of orgIds) {
+          await orgRoomStub(env, orgId)?.onMemberRevoked(user.id).catch(() => undefined);
+        }
         // A user deleted straight from the WorkOS dashboard still gets their
         // chats, devices and credentials purged; for deletions we started this
         // finds the run already recorded and does nothing.

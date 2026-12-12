@@ -1,6 +1,7 @@
 import type { VaultRpc } from "../vault/src/api";
 import type { AccountPurgeParams, OrgPurgeParams } from "./account-purge";
 import type { CloudAccount, LifecycleParams, ProvisionParams } from "./cloud/cloud-account";
+import type { OrgCloudAccount } from "./cloud/org-cloud-account";
 import type { CloudIndex } from "./cloud/cloud-index";
 import type { OrgRoom } from "./org-room";
 
@@ -70,6 +71,8 @@ export interface Env {
   //    `available: false` / 503 on the Cloud routes and nothing else changes.
   /** Per-user Cloud account: projects, sessions, metering (`cloud1/{orgId}/{userId}`). */
   CLOUD_ACCOUNTS?: DurableObjectNamespace<CloudAccount>;
+  /** Organization-shared Cloud account (`org-cloud1/{orgId}`). */
+  ORG_CLOUD_ACCOUNTS?: DurableObjectNamespace<OrgCloudAccount>;
   /** The billing walk list (`index1`). */
   CLOUD_INDEX?: DurableObjectNamespace<CloudIndex>;
   CLOUD_PROVISION?: Workflow<ProvisionParams>;

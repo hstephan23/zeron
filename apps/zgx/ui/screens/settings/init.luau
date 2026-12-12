@@ -28,6 +28,8 @@ local about = require("@app/screens/settings/about")
 local cloud_page = require("@app/screens/settings/cloud")
 local billing_page = require("@app/screens/settings/billing")
 local cloud = require("@account/cloud")
+local org_cloud = require("@account/org_cloud")
+local org_vault = require("@account/org_vault")
 
 type Module = { ID: string, TITLE: string, view: () -> Node }
 
@@ -78,7 +80,7 @@ settings.add {
 }
 
 settings.extra("cloud", function(): { any }
-	if not cloud.offered() then
+	if not cloud.offered() and not org_cloud.offered() then
 		return {}
 	end
 	return {
@@ -87,7 +89,7 @@ settings.extra("cloud", function(): { any }
 	}
 end)
 ui.effect(function()
-	if cloud.offered() then
+	if cloud.offered() or org_cloud.offered() then
 		search.index(cloud_page.ID, ui.t("settings.cloud.title"), cloud_page.TERMS, cloud_page.ROWS)
 		search.index(billing_page.ID, ui.t("settings.billing.title"), billing_page.TERMS, billing_page.ROWS)
 	else
@@ -106,6 +108,34 @@ ui.effect(function()
 	elseif cloud_for:peek() ~= "" then
 		cloud_for:set("")
 		cloud.forget()
+	end
+end)
+local org_cloud_for = ui.state("settings_org_cloud_for", "")
+ui.effect(function()
+	local org_id = auth.org_id()
+	local org = store.org:get()
+	if org_id and org and org.organization_id == org_id then
+		local label = if type(org.name) == "string" and org.name ~= ""
+			then org.name
+			elseif type((org :: any).organization_name) == "string" and (org :: any).organization_name ~= "" then (org :: any).organization_name
+			else nil
+		auth.shared_org_name:set(label)
+	elseif not org_id then
+		auth.shared_org_name:set(nil)
+	end
+	if auth.state:get() == "signed_in" and org_id then
+		if org_cloud_for:peek() ~= org_id then
+			if org_cloud_for:peek() ~= "" then
+				org_cloud.clear()
+				org_vault.clear()
+			end
+			org_cloud_for:set(org_id)
+			org_cloud.load()
+		end
+	elseif org_cloud_for:peek() ~= "" then
+		org_cloud_for:set("")
+		org_cloud.clear()
+		org_vault.clear()
 	end
 end)
 

@@ -3,6 +3,8 @@
 local host = require("@app/screens/settings/host")
 local api = require("@account/api")
 local auth = require("@account/auth")
+local org_cloud = require("@account/org_cloud")
+local org_vault = require("@account/org_vault")
 local toast = require("@ds/toast")
 local PrivateText = require("@ds/private_text")
 
@@ -629,6 +631,9 @@ local function clear_org_scope()
 	bump_latest("members")
 	bump_latest("invitations")
 	bump_latest("policies")
+	org_cloud.clear()
+	org_vault.clear()
+	auth.shared_org_name:set(nil)
 	ui.batch(function()
 		M.members:set({})
 		M.invitations:set({})
@@ -696,7 +701,7 @@ function M.create_org(name: string, done: ((ok: boolean, word: string?) -> ())?)
 	end)
 end
 
-function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?)
+function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?, clear: { string }?)
 	local o = M.org:peek()
 	local id = if o then o.organization_id else org_id()
 	if not id then
@@ -712,9 +717,14 @@ function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?)
 		for k, v in patch do
 			next[k] = v
 		end
+		if clear then
+			for _, k in clear do
+				next[k] = nil
+			end
+		end
 		M.policies:set(next)
 	end
-	api.update_org_policies(id, patch):after(function(updated: any)
+	api.update_org_policies(id, patch, clear):after(function(updated: any)
 		if not still_in_scope() then
 			return
 		end
@@ -851,6 +861,9 @@ function M.forget()
 	for _, key in { "me", "card", "orgs", "org", "members", "invitations", "pending_invitations", "policies", "switch_org" } do
 		bump_latest(key)
 	end
+	org_cloud.clear()
+	org_vault.clear()
+	auth.shared_org_name:set(nil)
 	ui.batch(function()
 		M.me:set(nil)
 		M.card:set(nil)

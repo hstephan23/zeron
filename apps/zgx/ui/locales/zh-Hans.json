@@ -1704,6 +1704,36 @@
         "description": "隐藏 {name} 自带的 MCP 服务器和连接器，让它只使用「设置 → MCP」中的服务器，避免重复和多余的 token。",
         "unavailable": "{name} 无法隐藏自带的 MCP 服务器，会与 Zeron 的一起使用。",
         "terms": "mcp 服务器 连接器 内置 重复 token chatgpt 应用 claude.ai 自带 隐藏"
+      },
+      "org_vault": {
+        "title": "组织凭据库",
+        "description": "组织的共享 API 密钥、组织 GitHub 访问权限及本地设备短期租约。",
+        "refresh": "刷新组织凭据库",
+        "member_readonly": "只读视图 — 仅组织管理员可以配置组织凭据库密钥或 GitHub 连接。",
+        "failed_title": "无法加载组织凭据库",
+        "key_configured": "已在组织凭据库中配置",
+        "key_missing": "未配置",
+        "connected": "已连接",
+        "set_key": "设置密钥",
+        "update_key": "更新密钥",
+        "remove_key": "移除",
+        "key_dialog_title": "设置组织 {provider} API 密钥",
+        "key_dialog_body": "此密钥存储在组织凭据库中，并供已授权的组织云会话与已登记设备使用。",
+        "key_field_label": "API 密钥",
+        "key_field_placeholder": "粘贴 API 密钥",
+        "github_connected": "已连接为 {account}",
+        "github_missing": "未连接",
+        "leases_label": "允许本地设备租用组织凭据",
+        "leases_description": "允许成员登记个人设备以从组织凭据库拉取短期租约。",
+        "leases_on": "已允许",
+        "leases_off": "已禁用",
+        "enroll_label": "当前设备",
+        "enroll_description": "登记此电脑以请求短期组织凭据租约。",
+        "enrolled_hint": "此电脑已登记用于获取短期组织凭据租约。",
+        "leases_disabled_hint": "请先在上方启用本地组织凭据租约，然后再登记此电脑。",
+        "enrolled": "已登记",
+        "enroll": "登记设备",
+        "reenroll": "重新登记"
       }
     },
     "devices": {
@@ -1854,7 +1884,25 @@
       "name_member": "只有管理员可以重命名。",
       "everyone_in": "{org}中的所有成员及其在此可执行的操作。",
       "everyone": "组织中的所有成员。",
-      "find": "查找成员"
+      "find": "查找成员",
+      "org_cloud": {
+        "title": "组织云用量与额度上限",
+        "description": "按成员查看每月组织云用量，并设置每位成员的月度额度上限。",
+        "refresh": "刷新组织云用量",
+        "total_credits": "本月已使用 {credits} 额度",
+        "loading": "正在加载组织云用量…",
+        "default_cap": "默认月度上限：{cap} 额度",
+        "no_default_cap": "未设置全组织默认单人月度上限",
+        "member_zero": "本月 0 额度",
+        "member_with_cap": "{used} / {cap} 额度 · {sessions} 个会话",
+        "member_no_cap": "{used} 额度 · {sessions} 个会话 · 无独立上限",
+        "cap_exceeded": "已超上限",
+        "set_cap": "设置上限",
+        "cap_dialog_title": "为 {name} 设置月度额度上限",
+        "cap_dialog_body": "限制该成员每月可使用的组织云额度，留空可清除独立上限。",
+        "cap_field_label": "月度额度上限",
+        "cap_field_placeholder": "例如 500（留空则清除）"
+      }
     },
     "about": {
       "title": "关于与更新",
@@ -2080,6 +2128,16 @@
           "title": "请先完成登录以确认",
           "body": "请在刚打开的浏览器窗口中确认是你的本人操作，完成后将删除 {org}。"
         }
+      },
+      "org_cloud_enabled": {
+        "label": "启用组织云",
+        "description": "允许成员启动由组织计费的组织云会话。"
+      },
+      "org_cloud_member_cap": {
+        "label": "默认成员月度额度上限",
+        "description": "每位成员默认的月度组织云额度上限（可在“成员”中单独覆盖）。",
+        "placeholder": "无限制",
+        "clear": "清除"
       }
     },
     "cloud": {
@@ -2161,6 +2219,31 @@
         "terms": "reach access devices isolated isolate remote commands security 访问 范围 设备 隔离 命令 安全",
         "description": "新的 Cloud 对话是否可与你的其他设备协作（访问它们的对话并在其上运行命令），还是仅限于其自身的机器。你可以在每个对话的输入框中单独更改。",
         "failed": "无法更改新 Cloud 对话的访问范围。请稍后再试。"
+      },
+      "tabs": {
+        "personal": "个人云",
+        "org": "组织云"
+      },
+      "org": {
+        "overview_title": "组织云",
+        "overview_description": "使用组织共享凭据和仓库运行由组织计费的智能体沙盒。",
+        "named": "{org} 云端",
+        "enabled": "已启用",
+        "disabled": "已禁用",
+        "enable": "启用组织云",
+        "disable": "停用组织云",
+        "disable_confirm_title": "确定停用组织云吗？",
+        "disable_confirm_body": "成员将无法继续启动新的组织云会话，已停止的现有会话可能会被清理。",
+        "disabled_hint": "启用组织云，让成员可以启动共享的组织沙盒。",
+        "disabled_member_hint": "组织云尚未启用，请联系组织管理员开启。",
+        "enabled_hint": "此组织的组织云已启用。",
+        "member_spend_summary": "你本月的用量：{used} / {cap} 额度",
+        "credits_summary": "组织余额：{credits}",
+        "member_readonly": "只读视图 — 仅组织管理员可以修改组织云设置。",
+        "github_description": "连接组织 GitHub 应用，让组织云沙盒可以克隆并推送组织仓库。",
+        "github_member_readonly": "请联系组织管理员连接或管理组织 GitHub 应用。",
+        "member_usage_title": "成员用量",
+        "member_usage_description": "组织成员本月的组织云额度消耗。"
       }
     },
     "billing": {
@@ -2226,6 +2309,9 @@
       "pending": {
         "title": "在浏览器中完成",
         "body": "完成后此页面会更新。"
+      },
+      "org": {
+        "member_readonly": "仅组织管理员可以更改组织云套餐或购买额度。"
       }
     },
     "profile": {
@@ -3310,7 +3396,10 @@
       "blocked": {
         "project_gone": "该项目已不存在。请选择其他项目或不选择项目。",
         "cloud_needs_project": "Cloud 对话需要在项目中运行。请选择 Cloud 可以打开的项目。"
-      }
+      },
+      "personal_cloud": "个人云",
+      "org_cloud": "组织云",
+      "org_cloud_named": "{org} 云端"
     },
     "composer": {
       "account_not_switched": "无法切换账号",
@@ -3762,6 +3851,19 @@
     },
     "cloud": {
       "reach_not_changed": "无法更改此 Cloud 对话的访问范围。"
+    },
+    "org_cloud": {
+      "cap_update_failed": "无法更新额度上限",
+      "errors": {
+        "cap_exceeded": "你已达到本月组织云消费上限。",
+        "disabled": "此组织尚未启用组织云。",
+        "leases_disabled": "你的组织已禁用本地组织凭据租约。",
+        "membership_revoked": "你的组织成员资格已被撤销。",
+        "forbidden": "仅组织管理员可以执行此操作。",
+        "offline": "离线时不可用。",
+        "stale": "组织已切换，请重试。",
+        "outdated": "请更新 Zeron Engine 后再使用此组织云功能。"
+      }
     }
   },
   "plugins": {
@@ -4409,7 +4511,9 @@
       "error_not_found": "找不到源会话。",
       "error_invalid": "请检查目标项目或分支设置后重试。",
       "error_outdated": "请先更新引擎后再分叉共享会话。",
-      "error_generic": "分叉此会话时出现问题。"
+      "error_generic": "分叉此会话时出现问题。",
+      "cloud_scope_label": "云端环境",
+      "scope_personal": "个人云"
     }
   }
 }

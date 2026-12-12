@@ -103,6 +103,7 @@ export type ForkTarget = {
 	createWorktree: boolean?,
 	repo_url: string?,
 	repoUrl: string?,
+	scope: ("personal" | "org")?,
 }
 
 export type ForkChatParams = {

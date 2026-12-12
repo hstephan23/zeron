@@ -294,7 +294,7 @@ fn place_of(chat: &Json) -> Place {
 }
 
 fn deleted_with(chats: &[Json], root: &str) -> (u32, u32) {
-    let on_cloud = |c: &Json| c["deviceId"].as_str().unwrap_or_default().starts_with("cloud-");
+    let on_cloud = |c: &Json| crate::cloud::is_cloud_device_id(c["deviceId"].as_str().unwrap_or_default());
     let root_cloud = chats.iter().find(|c| c["id"].as_str() == Some(root)).is_some_and(on_cloud);
     let (mut subagents, mut sides) = (0, 0);
     let mut seen: HashSet<&str> = HashSet::from([root]);
@@ -1279,6 +1279,11 @@ impl Sessions {
         if let Some(reach) = field("reach").filter(|r| matches!(r.as_str(), "devices" | "isolated")) {
             params["cloudReach"] = Json::from(reach);
         }
+        if let Some(scope) = field("cloud_scope").filter(|s| matches!(s.as_str(), "personal" | "org")) {
+            if scope == "org" {
+                params["cloudScope"] = Json::from(scope);
+            }
+        }
         if let Some(config) = args
             .field("config")
             .filter(|c| !matches!(c, Value::Nil))
@@ -1376,8 +1381,7 @@ pub(crate) fn uses_cloud() -> bool {
 pub(crate) fn is_cloud(d: &Json) -> bool {
     let id = d["id"].as_str().unwrap_or_default();
     let platform = d["platform"].as_str().unwrap_or_default();
-    platform == "cloud"
-        || id.starts_with("cloud-")
+    crate::cloud::is_cloud_device(id, platform)
         || d["capabilities"]
             .as_array()
             .is_some_and(|c| c.iter().any(|c| matches!(c.as_str(), Some("cloud-session" | "cloud-account"))))
@@ -1419,6 +1423,16 @@ fn fail(error: &str) -> Outcome {
 
 pub(crate) fn cloud_words(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
+    for code in [
+        "member_spend_cap_exceeded",
+        "org_cloud_disabled",
+        "local_vault_leases_disabled",
+        "membership_revoked",
+    ] {
+        if lower.contains(code) {
+            return code.to_string();
+        }
+    }
     if lower.contains("credit") {
         return "You're out of Cloud credits. Add some in Settings → Billing.".into();
     }
@@ -1886,6 +1900,17 @@ mod tests {
         assert_eq!(super::deleted_with(all, "c"), (1, 1));
         assert_eq!(super::deleted_with(all, "others"), (0, 0));
         assert_eq!(super::deleted_with(all, "gone"), (0, 0));
+
+        let org_chats = serde_json::json!([
+            { "id": "oc", "deviceId": "org-cloud-1" },
+            { "id": "oc-side", "deviceId": "org-cloud-1", "parentChatId": "oc", "childKind": "side" },
+            { "id": "oc-sub", "deviceId": "org-cloud-2", "parentChatId": "oc", "childKind": "subagent" },
+        ]);
+        assert_eq!(super::deleted_with(org_chats.as_array().unwrap(), "oc"), (1, 1));
+        assert!(super::is_cloud(&serde_json::json!({ "id": "org-cloud-1" })));
+        assert_eq!(super::cloud_words("member_spend_cap_exceeded: Monthly cap reached"), "member_spend_cap_exceeded");
+        assert_eq!(super::cloud_words("org_cloud_disabled"), "org_cloud_disabled");
+        assert_eq!(super::cloud_words("membership_revoked"), "membership_revoked");
     }
 
     #[test]

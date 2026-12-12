@@ -553,7 +553,7 @@ apis.org_policies = function(id: string): any
 	log(`account.org_policies:{id}`)
 	return settled(table.clone(policies))
 end
-apis.update_org_policies = function(id: string, patch: { [string]: any }): any
+apis.update_org_policies = function(id: string, patch: { [string]: any }, clear: { string }?): any
 	log(`account.update_org_policies:{id}`)
 	if refuse:peek() then
 		refuse:set(false)
@@ -561,6 +561,17 @@ apis.update_org_policies = function(id: string, patch: { [string]: any }): any
 	end
 	for k, v in patch do
 		(policies :: any)[k] = v
+	end
+	if clear then
+		for _, k in clear do
+			(policies :: any)[k] = nil
+		end
+	end
+	if patch.orgCloudEnabled ~= nil then
+		ui.shared("cloud_stub_org_enabled", false):set(patch.orgCloudEnabled == true)
+	end
+	if patch.allowLocalVaultLeases ~= nil then
+		ui.shared("cloud_stub_org_leases", false):set(patch.allowLocalVaultLeases == true)
 	end
 	return maybe_held(table.clone(policies))
 end

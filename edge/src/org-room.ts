@@ -3,6 +3,7 @@ import { AUTH_ORG_ADMIN_HEADER, AUTH_ORG_HEADER, AUTH_USER_HEADER, apnsConfig, t
 import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { apnsSharePayload } from "./push-notify";
+import { isOrgCloudDevice, orgCloudAccountName } from "./cloud/policy";
 import {
   ALL_POLICY_KEYS,
   DEFAULT_ORG_POLICIES,
@@ -594,6 +595,8 @@ export class OrgRoom extends DurableObject<Env> {
         readonly userId?: string;
         readonly chatId?: string;
         readonly excludeUserIds?: readonly string[];
+        readonly reason?: string;
+        readonly allForUser?: boolean;
       };
     }>,
     orgId: string
@@ -621,11 +624,12 @@ export class OrgRoom extends DurableObject<Env> {
         }
       }
       if (target.chatId && this.env.PREVIEW_ROOMS) {
-        const previewBody = JSON.stringify({
-          ...(target.body.userId ? { userId: target.body.userId } : {}),
-          ...(target.body.excludeUserIds ? { excludeUserIds: target.body.excludeUserIds } : {})
-        });
         for (const previewChatId of new Set([target.chatId, ...(target.childChatIds ?? [])])) {
+          const previewBody = JSON.stringify({
+            ...(target.body.userId ? { userId: target.body.userId } : { chatId: previewChatId }),
+            ...(target.body.excludeUserIds ? { excludeUserIds: target.body.excludeUserIds } : {}),
+            ...(target.body.reason ? { reason: target.body.reason } : {})
+          });
           const stub = this.env.PREVIEW_ROOMS.get(
             this.env.PREVIEW_ROOMS.idFromName(`preview-chat1/${previewChatId}`)
           );
@@ -869,10 +873,47 @@ export class OrgRoom extends DurableObject<Env> {
     return created.length;
   }
 
+  isUserRevoked(userId: string): boolean {
+    if (this.checkPurged()) return false;
+    return this.isRevoked(userId);
+  }
+
+  getOrgCloudAndVaultState(userId: string): {
+    readonly purged: boolean;
+    readonly revoked: boolean;
+    readonly policies: OrgPolicies;
+  } {
+    if (this.checkPurged()) {
+      return { purged: true, revoked: false, policies: { ...DEFAULT_ORG_POLICIES } };
+    }
+    return {
+      purged: false,
+      revoked: this.isRevoked(userId),
+      policies: this.readPolicies()
+    };
+  }
+
+  setOrgCloudEnabled(enabled: boolean, updatedBy: string): OrgPolicies {
+    if (this.checkPurged()) return { ...DEFAULT_ORG_POLICIES };
+    const next = this.updatePolicies({ orgCloudEnabled: enabled }, updatedBy);
+    this.broadcast({ type: "policy_updated", policies: next });
+    return next;
+  }
+
   async onMemberRevoked(userId: string): Promise<number> {
     if (this.checkPurged()) return this.getRevocationEpoch();
     const now = Date.now();
     const orgId = this.getMeta(ORG_ID_META_KEY) ?? "";
+
+    let newOwner: string | undefined;
+    if (orgId && this.env.USER_DIRECTORY) {
+      try {
+        const admins = await callUserDirectory(this.env, (d) => d.activeOrgAdmins(orgId), { safeToRetry: true });
+        newOwner = admins.find((id) => id !== userId && !this.isRevoked(id));
+      } catch (e) {
+        console.warn("org-room: activeOrgAdmins failed during revocation", orgId, String(e));
+      }
+    }
 
     const { nextEpoch, modifiedChatIds, allAffectedChatIds } = this.ctx.storage.transactionSync(() => {
       const epoch = this.getRevocationEpoch() + 1;
@@ -909,11 +950,25 @@ export class OrgRoom extends DurableObject<Env> {
             owned.chat_id
           );
         } else {
-          this.ctx.storage.sql.exec(
-            "UPDATE shares SET acl_version = acl_version + 1, updated_at = ? WHERE chat_id = ? AND deleted_at IS NULL",
-            now,
-            owned.chat_id
-          );
+          if (newOwner) {
+            this.ctx.storage.sql.exec(
+              "UPDATE shares SET owner_user_id = ?, frozen = 0, acl_version = acl_version + 1, updated_at = ? WHERE chat_id = ? AND deleted_at IS NULL",
+              newOwner,
+              now,
+              owned.chat_id
+            );
+            this.ctx.storage.sql.exec(
+              "DELETE FROM share_members WHERE chat_id = ? AND user_id = ?",
+              owned.chat_id,
+              newOwner
+            );
+          } else {
+            this.ctx.storage.sql.exec(
+              "UPDATE shares SET frozen = 0, acl_version = acl_version + 1, updated_at = ? WHERE chat_id = ? AND deleted_at IS NULL",
+              now,
+              owned.chat_id
+            );
+          }
         }
       }
       for (const chatId of memberChats) {
@@ -963,12 +1018,89 @@ export class OrgRoom extends DurableObject<Env> {
     }
 
     const syncTasks: Promise<void>[] = [];
+    if (orgId && this.env.VAULT) {
+      syncTasks.push(
+        this.env.VAULT.revokeUserDevices(orgId, userId)
+          .then((res) => {
+            if (!res.ok) {
+              console.warn("org-room: vault revokeUserDevices failed", orgId, userId, res.error, res.message);
+            }
+          })
+          .catch((e: unknown) => console.warn("org-room: vault revokeUserDevices threw", orgId, userId, String(e)))
+      );
+    }
+    if (orgId && newOwner && this.env.ORG_CLOUD_ACCOUNTS) {
+      syncTasks.push(
+        this.env.ORG_CLOUD_ACCOUNTS.get(this.env.ORG_CLOUD_ACCOUNTS.idFromName(orgCloudAccountName(orgId)))
+          .reassignUserSessions(userId, newOwner)
+          .then(() => undefined)
+          .catch((e: unknown) => console.warn("org-room: org cloud reassign failed", orgId, userId, String(e)))
+      );
+    }
+    if (orgId && this.env.PREVIEW_ROOMS) {
+      const userPreview = this.env.PREVIEW_ROOMS.get(
+        this.env.PREVIEW_ROOMS.idFromName(`preview1/${orgId}/${userId}`)
+      );
+      syncTasks.push(
+        userPreview
+          .fetch("https://preview/revoke-peer", {
+            method: "POST",
+            headers: { [AUTH_USER_HEADER]: userId, "content-type": "application/json" },
+            body: JSON.stringify({ userId, reason: "membership_revoked" })
+          })
+          .then((res) => res.arrayBuffer())
+          .then(() => undefined)
+          .catch(() => {})
+      );
+    }
+    if (orgId && this.env.REGISTRY_ROOMS && this.env.DEVICE_ROOMS) {
+      syncTasks.push(
+        (async () => {
+          try {
+            const reg = this.env.REGISTRY_ROOMS.get(
+              this.env.REGISTRY_ROOMS.idFromName(`reg1/${orgId}/${userId}`)
+            );
+            const res = await reg.fetch("https://registry/rows?cursor=0", {
+              headers: { [AUTH_USER_HEADER]: userId }
+            });
+            if (!res.ok) return;
+            const { rows } = (await res.json()) as {
+              rows: Array<{ kind: string; id: string; deleted: boolean }>;
+            };
+            const deviceIds = rows
+              .filter((r) => r.kind === "devices" && !r.deleted && !isOrgCloudDevice(r.id))
+              .map((r) => r.id);
+            await Promise.allSettled(
+              deviceIds.flatMap((deviceId) =>
+                [`d3/${orgId}/${deviceId}`, `d2/${deviceId}`].map((roomName) =>
+                  this.env.DEVICE_ROOMS.get(this.env.DEVICE_ROOMS.idFromName(roomName))
+                    .fetch("https://device/revoke-peer", {
+                      method: "POST",
+                      headers: { [AUTH_USER_HEADER]: userId, "content-type": "application/json" },
+                      body: JSON.stringify({ userId, reason: "membership_revoked", allForUser: true })
+                    })
+                    .then((r) => r.arrayBuffer())
+                    .catch(() => {})
+                )
+              )
+            );
+          } catch {
+          }
+        })()
+      );
+    }
+
     const peerRevocations: Array<{
       readonly deviceId?: string;
       readonly chatId?: string;
       readonly childChatIds?: readonly string[];
       readonly ownerUserId: string;
-      readonly body: { readonly userId?: string; readonly chatId?: string };
+      readonly body: {
+        readonly userId?: string;
+        readonly chatId?: string;
+        readonly reason?: string;
+        readonly allForUser?: boolean;
+      };
     }> = [];
     for (const chatId of allAffectedChatIds) {
       const share = this.readShareRow(chatId);
@@ -986,8 +1118,8 @@ export class OrgRoom extends DurableObject<Env> {
         childChatIds: childIds,
         ownerUserId: share.owner_user_id,
         body: frozenByDeparture
-          ? { chatId: share.root_chat_id }
-          : { userId, chatId: share.root_chat_id }
+          ? { chatId: share.root_chat_id, reason: "membership_revoked" }
+          : { userId, chatId: share.root_chat_id, reason: "membership_revoked", allForUser: true }
       });
     }
     syncTasks.push(this.revokePeerSockets(peerRevocations, orgId));

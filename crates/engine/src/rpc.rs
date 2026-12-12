@@ -753,6 +753,8 @@ enum MutateParams {
         cloud: bool,
         #[serde(default)]
         cloud_reach: Option<zeron_proto::CloudReach>,
+        #[serde(default, alias = "scope")]
+        cloud_scope: Option<zeron_proto::CloudScope>,
     },
     #[serde(rename_all = "camelCase")]
     CreateSpace {
@@ -1036,7 +1038,7 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("auth unavailable".into()))
     }
 
-    fn cloud(&self) -> crate::cloud_client::CloudClient {
+    fn cloud_for(&self, scope: zeron_proto::CloudScope) -> crate::cloud_client::CloudClient {
         use crate::cloud_client::CloudClient;
         if self.engine_info.workspace_scope == WorkspaceScope::Local {
             return CloudClient::unavailable();
@@ -1054,7 +1056,36 @@ impl EngineRpc {
             },
             _ => self.workspace.org_id().to_string(),
         };
-        CloudClient::new(edge.url.clone(), org_id, edge.token.clone())
+        CloudClient::new(edge.url.clone(), org_id, edge.token.clone()).with_scope(scope)
+    }
+
+    fn is_org_cloud_chat(&self, chat_id: &str) -> bool {
+        self.workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|chat| zeron_proto::is_org_cloud_device(&chat.device_id))
+            || self.org_sync.share_for(chat_id).is_some_and(|share| {
+                share.host_kind == zeron_proto::SessionHostKind::OrgCloud
+                    || zeron_proto::is_org_cloud_device(&share.host_device_id)
+            })
+    }
+
+    fn session_cloud_scope(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<zeron_proto::CloudScope, RpcError> {
+        if params.get("scope").is_some_and(|v| !v.is_null()) {
+            return parse_cloud_scope(params);
+        }
+        if params
+            .get("chatId")
+            .and_then(|v| v.as_str())
+            .is_some_and(|chat_id| self.is_org_cloud_chat(chat_id))
+        {
+            return Ok(zeron_proto::CloudScope::Org);
+        }
+        Ok(zeron_proto::CloudScope::Personal)
     }
 
     fn host_switches_providers(&self, chat_id: &str) -> bool {
@@ -1076,13 +1107,18 @@ impl EngineRpc {
             })
     }
 
-    fn delete_cloud_machines(&self, chat_ids: Vec<String>) {
-        if chat_ids.is_empty() {
+    fn delete_cloud_machines(&self, chats: Vec<(String, zeron_proto::CloudScope)>) {
+        if chats.is_empty() {
             return;
         }
-        let cloud = self.cloud();
+        let personal = self.cloud_for(zeron_proto::CloudScope::Personal);
+        let org = self.cloud_for(zeron_proto::CloudScope::Org);
         tokio::spawn(async move {
-            for chat_id in chat_ids {
+            for (chat_id, scope) in chats {
+                let cloud = match scope {
+                    zeron_proto::CloudScope::Personal => &personal,
+                    zeron_proto::CloudScope::Org => &org,
+                };
                 match cloud.delete_session(&chat_id).await {
                     Ok(_) => tracing::info!(chat = %chat_id, "deleted chat's Cloud machine"),
                     Err(err) => {
@@ -1094,7 +1130,7 @@ impl EngineRpc {
     }
 
     fn is_cloud_account_device(&self, device_id: &str) -> bool {
-        if crate::cloud_accounts::is_cloud_accounts_target(device_id) {
+        if crate::cloud_accounts::is_cloud_accounts_target(device_id) || device_id == "org-cloud" {
             return true;
         }
         self.workspace.read_devices().is_ok_and(|devices| {
@@ -1112,12 +1148,13 @@ impl EngineRpc {
         target: &str,
         method: &str,
         params: &serde_json::Value,
+        scope: zeron_proto::CloudScope,
     ) -> Option<Result<RpcReply, RpcError>> {
         let account = self.is_cloud_account_device(target);
         let local = |drop: &[&str]| {
             let mut params = params.clone();
             if let Some(map) = params.as_object_mut() {
-                for key in ["targetDeviceId"].iter().chain(drop) {
+                for key in ["targetDeviceId", "scope"].iter().chain(drop) {
                     map.remove(*key);
                 }
             }
@@ -1125,7 +1162,7 @@ impl EngineRpc {
         };
         match method {
             methods::LIST_HARNESSES => {
-                let ready = crate::cloud_accounts::ready_harnesses(&self.cloud()).await;
+                let ready = crate::cloud_accounts::ready_harnesses(&self.cloud_for(scope)).await;
                 let descriptors: Vec<_> = self
                     .registry
                     .descriptors()
@@ -1150,7 +1187,7 @@ impl EngineRpc {
                         zeron_proto::providers::provider_name(p.harness)
                     ))));
                 }
-                if let Some(models) = self.cloud_models(p.harness).await {
+                if let Some(models) = self.cloud_models(p.harness, scope).await {
                     return Some(RpcReply::value(&models));
                 }
                 let fallback = self
@@ -1238,10 +1275,18 @@ impl EngineRpc {
         }
     }
 
-    async fn cloud_models(&self, harness: HarnessId) -> Option<Vec<zeron_proto::Model>> {
+    async fn cloud_models(
+        &self,
+        harness: HarnessId,
+        scope: zeron_proto::CloudScope,
+    ) -> Option<Vec<zeron_proto::Model>> {
         let key = serde_json::to_value(harness).ok()?.as_str()?.to_owned();
-        let path = self.repos.data_dir().join("cloud-models.json");
-        let cloud = self.cloud();
+        let file = match scope {
+            zeron_proto::CloudScope::Personal => "cloud-models.json",
+            zeron_proto::CloudScope::Org => "cloud-org-models.json",
+        };
+        let path = self.repos.data_dir().join(file);
+        let cloud = self.cloud_for(scope);
         let (listed, accounts) = tokio::join!(
             cloud.models(),
             crate::cloud_accounts::active_accounts(&cloud, harness)
@@ -1272,10 +1317,13 @@ impl EngineRpc {
             repo: String,
             #[serde(default)]
             default_branch: Option<String>,
+            #[serde(default)]
+            scope: zeron_proto::CloudScope,
         }
         let p: P = parse_params(params)?;
+        reject_peer_for_org(p.scope)?;
         let mut names = self
-            .cloud()
+            .cloud_for(p.scope)
             .github_branches(&p.repo)
             .await
             .map_err(|e| RpcError::Failed(e.to_string()))?;
@@ -1306,10 +1354,11 @@ impl EngineRpc {
         branch: Option<&str>,
         cloud: bool,
         reach: Option<zeron_proto::CloudReach>,
+        cloud_scope: zeron_proto::CloudScope,
         config: Option<&ChatConfig>,
     ) -> Result<Option<CloudHost>, RpcError> {
         let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
-        let on_cloud = |device_id: &str| device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX);
+        let on_cloud = |device_id: &str| zeron_proto::is_cloud_device(device_id, "");
         let elsewhere = |parent: &str| {
             matches!(zeron_rpc::caller(), zeron_rpc::Caller::Agent { .. })
                 && device_id.is_some_and(|device| !device.is_empty() && device != parent)
@@ -1350,8 +1399,13 @@ impl EngineRpc {
                         .into(),
                 ));
             }
+            let runner_scope = if zeron_proto::is_org_cloud_device(self.doc_host.device_id()) {
+                zeron_proto::CloudScope::Org
+            } else {
+                cloud_scope
+            };
             let started = self
-                .cloud()
+                .cloud_for(runner_scope)
                 .create_child_session(chat_id, parent, branch, config, child_kind)
                 .await
                 .map_err(|e| RpcError::Failed(format!("Couldn't start a Cloud session: {e}")))?;
@@ -1372,7 +1426,7 @@ impl EngineRpc {
         let full_name = space.github_repo.ok_or_else(|| {
             RpcError::Failed("This project has no GitHub repository for Cloud to clone.".into())
         })?;
-        let cloud_client = self.cloud();
+        let cloud_client = self.cloud_for(cloud_scope);
         let repo = cloud_client
             .github_repos(Some(&full_name))
             .await
@@ -1530,7 +1584,12 @@ impl EngineRpc {
                     )
                 }
             }
-            zeron_proto::ForkTarget::Cloud { repo_url, branch } => {
+            zeron_proto::ForkTarget::Cloud {
+                repo_url,
+                branch,
+                scope,
+            } => {
+                reject_peer_for_org(scope)?;
                 let clean_branch = branch
                     .as_deref()
                     .map(str::trim)
@@ -1587,7 +1646,7 @@ impl EngineRpc {
                     .clone()
                     .or_else(|| source_space_id.clone())
                     .unwrap_or_else(|| format!("fork:{new_chat_id}"));
-                let cloud_client = self.cloud();
+                let cloud_client = self.cloud_for(scope);
                 let repo = cloud_client
                     .github_repos(Some(&full_name))
                     .await
@@ -2116,8 +2175,9 @@ impl EngineRpc {
         {
             return Err(RpcError::Failed("That looks like a key — give it a name instead.".into()));
         }
-        if target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+        if zeron_proto::is_cloud_device(target, "")
             || crate::cloud_accounts::is_cloud_accounts_target(target)
+            || target == "org-cloud"
         {
             return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
         }
@@ -2590,6 +2650,7 @@ impl EngineRpc {
                 child_kind,
                 cloud: _,
                 cloud_reach: _,
+                cloud_scope: _,
             } => {
                 tracing::debug!(target: "first_word", chat = %chat_id, "create chat");
                 let parent_chat_id = parent_chat_id
@@ -2621,7 +2682,7 @@ impl EngineRpc {
                 git_detected,
                 github_repo,
             } => match github_repo {
-                Some(repo) if device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX) => self
+                Some(repo) if zeron_proto::is_cloud_device(&device_id, "") => self
                     .workspace
                     .create_cloud_space(&space_id, &device_id, &path, name, &repo)
                     .map_err(failed),
@@ -2648,15 +2709,15 @@ impl EngineRpc {
             }
             MutateParams::DeleteSpace { space_id } => {
                 let chats = self.workspace.read_chats().unwrap_or_default();
-                let mut cloud_chats: Vec<String> = chats
+                let mut cloud_chats: Vec<(String, zeron_proto::CloudScope)> = chats
                     .iter()
                     .filter(|chat| {
                         chat.space_id.as_deref() == Some(space_id.as_str())
                             && zeron_proto::is_cloud_device(&chat.device_id, "")
                     })
-                    .map(|chat| chat.id.clone())
+                    .map(|chat| (chat.id.clone(), chat_cloud_scope(&chat.device_id)))
                     .collect();
-                let orphans: Vec<String> = chats
+                let orphans: Vec<(String, zeron_proto::CloudScope)> = chats
                     .iter()
                     .filter(|chat| {
                         chat.space_id.is_none()
@@ -2664,12 +2725,12 @@ impl EngineRpc {
                             && chat
                                 .parent_chat_id
                                 .as_ref()
-                                .is_some_and(|parent| cloud_chats.contains(parent))
+                                .is_some_and(|parent| cloud_chats.iter().any(|(id, _)| id == parent))
                     })
-                    .map(|chat| chat.id.clone())
+                    .map(|chat| (chat.id.clone(), chat_cloud_scope(&chat.device_id)))
                     .collect();
                 let deleted = self.workspace.delete_space(&space_id).map_err(failed)?;
-                for orphan in &orphans {
+                for (orphan, _) in &orphans {
                     if let Err(err) = self.workspace.delete_chat(orphan) {
                         tracing::warn!(chat = %orphan, error = %err, "deleting a Cloud chat's child failed");
                     }
@@ -2756,21 +2817,21 @@ impl EngineRpc {
                     .map(drop)
             }
             MutateParams::DeleteChat { chat_id } => {
-                let on_cloud = self
+                let root_scope = self
                     .workspace
                     .chat(&chat_id)
                     .ok()
                     .flatten()
-                    .is_some_and(|chat| zeron_proto::is_cloud_device(&chat.device_id, ""));
+                    .filter(|chat| zeron_proto::is_cloud_device(&chat.device_id, ""))
+                    .map(|chat| chat_cloud_scope(&chat.device_id));
                 let children = chat_descendants(
                     &self.workspace.read_chats().unwrap_or_default(),
                     &chat_id,
-                    on_cloud,
+                    root_scope.is_some(),
                 );
-                let cloud_children: Vec<String> = children
+                let cloud_children: Vec<(String, zeron_proto::CloudScope)> = children
                     .iter()
-                    .filter(|(_, cloud)| *cloud)
-                    .map(|(id, _)| id.clone())
+                    .filter_map(|(id, scope)| scope.map(|scope| (id.clone(), scope)))
                     .collect();
                 let children: Vec<String> = children.into_iter().map(|(id, _)| id).collect();
                 self.voice.retire_chat(&chat_id);
@@ -2783,8 +2844,12 @@ impl EngineRpc {
                     }
                     self.doc_host.purge_chat(child);
                 }
-                if on_cloud {
-                    self.delete_cloud_machines(std::iter::once(chat_id).chain(cloud_children).collect());
+                if let Some(root_scope) = root_scope {
+                    self.delete_cloud_machines(
+                        std::iter::once((chat_id, root_scope))
+                            .chain(cloud_children)
+                            .collect(),
+                    );
                 }
                 Ok(())
             }
@@ -2847,12 +2912,52 @@ impl EngineRpc {
     }
 }
 
+fn chat_cloud_scope(device_id: &str) -> zeron_proto::CloudScope {
+    if zeron_proto::is_org_cloud_device(device_id) {
+        zeron_proto::CloudScope::Org
+    } else {
+        zeron_proto::CloudScope::Personal
+    }
+}
+
+fn parse_cloud_scope(params: &serde_json::Value) -> Result<zeron_proto::CloudScope, RpcError> {
+    match params.get("scope") {
+        None | Some(serde_json::Value::Null) => Ok(zeron_proto::CloudScope::Personal),
+        Some(value) => serde_json::from_value::<zeron_proto::CloudScope>(value.clone())
+            .map_err(|_| RpcError::BadParams("scope must be \"personal\" or \"org\"".into())),
+    }
+}
+
+fn target_cloud_scope(
+    target: &str,
+    params: &serde_json::Value,
+) -> Result<zeron_proto::CloudScope, RpcError> {
+    if params.get("scope").is_some_and(|v| !v.is_null()) {
+        return parse_cloud_scope(params);
+    }
+    if zeron_proto::is_org_cloud_device(target) || target == "org-cloud" {
+        return Ok(zeron_proto::CloudScope::Org);
+    }
+    Ok(zeron_proto::CloudScope::Personal)
+}
+
+fn reject_peer_for_org(scope: zeron_proto::CloudScope) -> Result<(), RpcError> {
+    if scope == zeron_proto::CloudScope::Org
+        && matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { .. })
+    {
+        return Err(RpcError::PermissionDenied(
+            "org cloud, vault, and billing RPCs are not permitted for peers".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn chat_descendants(
     chats: &[zeron_proto::Chat],
     root: &str,
     root_on_cloud: bool,
-) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
+) -> Vec<(String, Option<zeron_proto::CloudScope>)> {
+    let mut out: Vec<(String, Option<zeron_proto::CloudScope>)> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::from([root]);
     let mut frontier: Vec<(&str, bool)> = vec![(root, root_on_cloud)];
     while let Some((parent, parent_on_cloud)) = frontier.pop() {
@@ -2864,7 +2969,7 @@ fn chat_descendants(
             if (on_cloud && !parent_on_cloud) || !seen.insert(chat.id.as_str()) {
                 continue;
             }
-            out.push((chat.id.clone(), on_cloud));
+            out.push((chat.id.clone(), on_cloud.then(|| chat_cloud_scope(&chat.device_id))));
             frontier.push((chat.id.as_str(), on_cloud));
         }
     }
@@ -4406,22 +4511,29 @@ impl RpcService for EngineRpc {
             }
             if crate::cloud_accounts::handles(method)
                 && (crate::cloud_accounts::is_cloud_accounts_target(&target)
-                    || (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+                    || target == "org-cloud"
+                    || (zeron_proto::is_cloud_device(&target, "")
                         && !crate::runner::is_cloud_platform()))
             {
+                let scope = target_cloud_scope(&target, &params)?;
+                reject_peer_for_org(scope)?;
                 return Box::pin(crate::cloud_accounts::dispatch(
-                    self.cloud(),
+                    self.cloud_for(scope),
                     self.agent_accounts.clone(),
                     method,
                     params,
                 ))
                 .await;
             }
-            if (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
-                || crate::cloud_accounts::is_cloud_accounts_target(&target))
-                && let Some(reply) = self.answer_for_cloud(&target, method, &params).await
+            if zeron_proto::is_cloud_device(&target, "")
+                || crate::cloud_accounts::is_cloud_accounts_target(&target)
+                || target == "org-cloud"
             {
-                return reply;
+                let scope = target_cloud_scope(&target, &params)?;
+                reject_peer_for_org(scope)?;
+                if let Some(reply) = self.answer_for_cloud(&target, method, &params, scope).await {
+                    return reply;
+                }
             }
             if matches!(
                 method,
@@ -4506,7 +4618,64 @@ impl RpcService for EngineRpc {
             ))
             .await;
         }
+        if method == methods::ORG_VAULT_ENROLL_DEVICE {
+            if params.get("scope").is_some_and(|v| !v.is_null())
+                && parse_cloud_scope(&params)? != zeron_proto::CloudScope::Org
+            {
+                return Err(RpcError::BadParams(
+                    "OrgVaultEnrollDevice requires scope \"org\"".into(),
+                ));
+            }
+            reject_peer_for_org(zeron_proto::CloudScope::Org)?;
+            let device_id = self.doc_host.device_id();
+            if crate::runner::is_cloud_platform() || zeron_proto::is_cloud_device(device_id, "") {
+                return Err(RpcError::Failed(
+                    "Only local devices can enroll with Org Vault.".into(),
+                ));
+            }
+            let cloud = self.cloud_for(zeron_proto::CloudScope::Org);
+            if !cloud.is_available() {
+                return Err(RpcError::Failed(crate::cloud_client::UNAVAILABLE.into()));
+            }
+            let key = crate::mcp_servers::vault_client::LaptopDeviceKey::new(
+                self.repos.data_dir(),
+                device_id,
+            );
+            let public_key = key
+                .public_key_b64url()
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
+            let status = cloud
+                .enroll_local_device(device_id, &public_key)
+                .await
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
+            return RpcReply::value(&status);
+        }
         if crate::cloud_client::handles(method) {
+            let scope = if matches!(
+                method,
+                methods::ORG_CLOUD_MEMBER_USAGE | methods::ORG_CLOUD_SET_MEMBER_CAP
+            ) {
+                if params.get("scope").is_some_and(|v| !v.is_null())
+                    && parse_cloud_scope(&params)? != zeron_proto::CloudScope::Org
+                {
+                    return Err(RpcError::BadParams(
+                        "Org Cloud RPCs require scope \"org\"".into(),
+                    ));
+                }
+                zeron_proto::CloudScope::Org
+            } else if matches!(
+                method,
+                methods::CLOUD_SESSION_WAKE
+                    | methods::CLOUD_SESSION_SLEEP
+                    | methods::CLOUD_SESSION_RETRY
+                    | methods::CLOUD_SESSION_DELETE
+                    | methods::CLOUD_SESSION_SET_REACH
+            ) {
+                self.session_cloud_scope(&params)?
+            } else {
+                parse_cloud_scope(&params)?
+            };
+            reject_peer_for_org(scope)?;
             if matches!(
                 method,
                 methods::CLOUD_SESSION_WAKE | methods::CLOUD_SESSION_RETRY
@@ -4516,8 +4685,21 @@ impl RpcService for EngineRpc {
                 tracing::warn!(chat = %p.chat_id, %err, "waiting messages not restarted for a wake");
             }
             return Box::pin(crate::cloud_client::dispatch(
-                self.cloud(),
+                self.cloud_for(scope),
                 &self.agent_accounts,
+                method,
+                params,
+            ))
+            .await;
+        }
+        if crate::cloud_accounts::handles(method)
+            && parse_cloud_scope(&params)? == zeron_proto::CloudScope::Org
+            && !crate::runner::is_cloud_platform()
+        {
+            reject_peer_for_org(zeron_proto::CloudScope::Org)?;
+            return Box::pin(crate::cloud_accounts::dispatch(
+                self.cloud_for(zeron_proto::CloudScope::Org),
+                self.agent_accounts.clone(),
                 method,
                 params,
             ))
@@ -5591,8 +5773,14 @@ impl RpcService for EngineRpc {
                     child_kind,
                     cloud,
                     cloud_reach,
+                    cloud_scope,
                 } = &p
-                    && let Some(host) = Box::pin(self.cloud_chat_host(
+                {
+                    let cloud_scope = cloud_scope.unwrap_or_default();
+                    if *cloud {
+                        reject_peer_for_org(cloud_scope)?;
+                    }
+                    if let Some(host) = Box::pin(self.cloud_chat_host(
                         chat_id,
                         space_id.as_deref(),
                         device_id.as_deref(),
@@ -5601,10 +5789,11 @@ impl RpcService for EngineRpc {
                         branch.as_deref().filter(|b| !b.is_empty()),
                         *cloud,
                         cloud_reach.filter(|_| zeron_rpc::caller().is_local()),
+                        cloud_scope,
                         config.as_ref(),
                     ))
                     .await?
-                {
+                    {
                     if host.row_written {
                         if let Some(parent) = parent_chat_id.as_deref() {
                             self.org_sync.register_share_child(chat_id, parent, None);
@@ -5638,6 +5827,7 @@ impl RpcService for EngineRpc {
                     return RpcReply::value(&serde_json::json!({
                         "ok": true, "deviceId": host.device_id, "cwd": cwd,
                     }));
+                    }
                 }
                 let sidebar_pins = matches!(&p, MutateParams::ChangeSidebarPin { .. });
                 let created = match &p {
@@ -6228,18 +6418,20 @@ impl RpcService for EngineRpc {
                 #[serde(default)]
                 struct P {
                     query: Option<String>,
+                    scope: zeron_proto::CloudScope,
                 }
                 let p: P = if params.is_null() {
                     P::default()
                 } else {
                     parse_params(params)?
                 };
+                reject_peer_for_org(p.scope)?;
                 let repos = match &self.credentials {
                     Some(broker) => broker
                         .list_github_repos(p.query.as_deref())
                         .await
                         .map_err(RpcError::Failed)?,
-                    None => Box::pin(self.cloud().github_repos(p.query.as_deref()))
+                    None => Box::pin(self.cloud_for(p.scope).github_repos(p.query.as_deref()))
                         .await
                         .map_err(|e| RpcError::Failed(e.to_string()))?,
                 };
@@ -6944,7 +7136,7 @@ impl RpcService for EngineRpc {
                     return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
                 }
                 if let zeron_rpc::Caller::Peer { device: Some(sender), .. } = zeron_rpc::caller()
-                    && sender.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+                    && zeron_proto::is_cloud_device(&sender, "")
                 {
                     return Err(RpcError::Failed(
                         "A Cloud machine can't add API keys to your computers — add the key here.".into(),
@@ -7287,8 +7479,10 @@ impl RpcService for EngineRpc {
                         .unwrap_or_else(|| self.doc_host.device_id().to_string())
                 });
                 let host_kind = p.host_kind.unwrap_or_else(|| {
-                    if host_device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX) {
+                    if zeron_proto::is_org_cloud_device(&host_device_id) {
                         zeron_proto::SessionHostKind::OrgCloud
+                    } else if zeron_proto::is_cloud_device(&host_device_id, "") {
+                        zeron_proto::SessionHostKind::PersonalCloud
                     } else {
                         zeron_proto::SessionHostKind::Local
                     }
@@ -11465,6 +11659,586 @@ mod m3_tests {
         assert!(saw_failed);
 
         drop(stream);
+        core.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn org_cloud_vault_billing_and_peer_isolation_m4() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use zeron_proto::{
+            CloudScope, CloudStatus, ForkChatResult, OrgCloudUsageSummary, SessionHostKind,
+            VaultStatus,
+        };
+
+        let seen: Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>> =
+            Arc::default();
+        let seen_srv = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_srv = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let req_line = header_str.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path_q = parts.next().unwrap_or("/");
+                    let path = path_q.split('?').next().unwrap_or("/").to_string();
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&raw[header_end..header_end + content_len])
+                            .unwrap_or_default();
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path_q.to_string(), body.clone()));
+
+                    let (status, resp) = match (method.as_str(), path.as_str()) {
+                        ("GET", "/cloud/org/org-1") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "state": "ready",
+                                "deviceId": "org-cloud-root",
+                                "available": true,
+                                "scope": "org",
+                                "orgCloudEnabled": true,
+                                "isAdmin": true,
+                                "memberMonthlyCredits": 40.0,
+                                "memberMonthlyCap": 1000.0
+                            }),
+                        ),
+                        ("GET", "/cloud/org-1") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "state": "ready",
+                                "deviceId": "cloud-personal",
+                                "available": true,
+                                "scope": "personal"
+                            }),
+                        ),
+                        ("GET", "/cloud/org/org-1/billing") => (
+                            "200 OK",
+                            serde_json::json!({"available": true, "hasCustomer": true}),
+                        ),
+                        ("GET", "/cloud/org/org-1/members/usage") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "month": "2026-12",
+                                "orgCap": 10000,
+                                "totalCredits": 40.0,
+                                "members": [{
+                                    "userId": "u-1",
+                                    "credits": 40.0,
+                                    "seconds": 120,
+                                    "dollars": 0.02,
+                                    "sessions": 1,
+                                    "cap": 1000,
+                                    "remainingCap": 960.0,
+                                    "capExceeded": false
+                                }]
+                            }),
+                        ),
+                        ("PUT", "/cloud/org/org-1/members/u-1/cap") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "month": "2026-12",
+                                "orgCap": 10000,
+                                "totalCredits": 40.0,
+                                "members": [{
+                                    "userId": "u-1",
+                                    "credits": 40.0,
+                                    "seconds": 120,
+                                    "dollars": 0.02,
+                                    "sessions": 1,
+                                    "cap": body["monthlyCreditCap"],
+                                    "remainingCap": null,
+                                    "capExceeded": false
+                                }]
+                            }),
+                        ),
+                        ("GET", "/vault/org/org-1") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "connections": [],
+                                "devices": [],
+                                "available": true,
+                                "scope": "org",
+                                "allowLocalVaultLeases": true,
+                                "isAdmin": true
+                            }),
+                        ),
+                        ("POST", "/vault/org/org-1/devices/enroll") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "connections": [],
+                                "devices": [{
+                                    "deviceId": body["deviceId"],
+                                    "kind": body["kind"],
+                                    "enrolledAt": 123
+                                }],
+                                "available": true,
+                                "scope": "org",
+                                "allowLocalVaultLeases": true,
+                                "isAdmin": false
+                            }),
+                        ),
+                        ("GET", "/vault/org/org-1/github/repos") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "repos": [{
+                                    "fullName": "acme/org-repo",
+                                    "cloneUrl": "https://github.com/acme/org-repo.git",
+                                    "defaultBranch": "main",
+                                    "private": true,
+                                    "pushedAt": 10
+                                }]
+                            }),
+                        ),
+                        ("GET", "/vault/org/org-1/github/branches") => (
+                            "200 OK",
+                            serde_json::json!({ "branches": ["dev", "main"] }),
+                        ),
+                        ("POST", "/cloud/org/org-1/sessions") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "chatId": body["chatId"],
+                                "deviceId": "org-cloud-vm-1",
+                                "spaceId": body["spaceId"],
+                                "repo": "acme/org-repo",
+                                "path": "/workspace/org-repo",
+                                "state": "provisioning",
+                                "createdAt": 10,
+                                "createdByUserId": "u-1",
+                                "scope": "org"
+                            }),
+                        ),
+                        ("POST", "/cloud/org/org-1/sessions/chat-org-1/wake")
+                        | ("POST", "/cloud/org/org-1/sessions/chat-org-share/wake")
+                        | ("POST", "/cloud/org/org-1/sessions/chat-org-1/sleep")
+                        | ("POST", "/cloud/org/org-1/sessions/chat-org-1/retry")
+                        | ("POST", "/cloud/org/org-1/sessions/chat-org-1/reach") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "chatId": "chat-org-1",
+                                "deviceId": "org-cloud-vm-1",
+                                "spaceId": "sp-org",
+                                "state": "ready",
+                                "createdAt": 10,
+                                "scope": "org"
+                            }),
+                        ),
+                        ("DELETE", "/cloud/org/org-1/sessions/chat-org-1") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "chatId": "chat-org-1",
+                                "deviceId": "org-cloud-vm-1",
+                                "spaceId": "sp-org",
+                                "state": "deleting",
+                                "createdAt": 10,
+                                "scope": "org"
+                            }),
+                        ),
+                        ("POST", "/cloud/org-1/sessions/chat-personal-1/wake") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "chatId": "chat-personal-1",
+                                "deviceId": "cloud-vm-1",
+                                "spaceId": "sp-org",
+                                "state": "ready",
+                                "createdAt": 10,
+                                "scope": "personal"
+                            }),
+                        ),
+                        ("PUT", "/org/org-1/shares/chat-org-1") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "share": {
+                                    "chatId": "chat-org-1",
+                                    "rootChatId": "chat-org-1",
+                                    "orgId": "org-1",
+                                    "ownerUserId": "u-1",
+                                    "hostDeviceId": body["hostDeviceId"],
+                                    "hostKind": body["hostKind"],
+                                    "title": "Org chat",
+                                    "orgRole": "driver",
+                                    "role": "owner",
+                                    "updatedAt": 1
+                                }
+                            }),
+                        ),
+                        ("PUT", "/org/org-1/shares/chat-personal-1") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "share": {
+                                    "chatId": "chat-personal-1",
+                                    "rootChatId": "chat-personal-1",
+                                    "orgId": "org-1",
+                                    "ownerUserId": "u-1",
+                                    "hostDeviceId": body["hostDeviceId"],
+                                    "hostKind": body["hostKind"],
+                                    "title": "Personal chat",
+                                    "orgRole": "driver",
+                                    "role": "owner",
+                                    "updatedAt": 1
+                                }
+                            }),
+                        ),
+                        ("POST", "/cloud/org/org-1/sessions/chat-cap/wake") => (
+                            "403 Forbidden",
+                            serde_json::json!({ "error": "member_spend_cap_exceeded" }),
+                        ),
+                        _ => ("404 Not Found", serde_json::json!({ "error": "not_found" })),
+                    };
+                    let payload = resp.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let edge = crate::EdgeConfig::with_static_token(format!("http://{addr}"), "tok-1")
+            .with_device("laptop-host")
+            .with_org(Some("org-1".into()));
+        let core = crate::EngineCore::assemble_with_identity(
+            root.path(),
+            Arc::new(crate::default_registry()),
+            HarnessId::Mock,
+            Some(edge),
+            "org-1",
+            "u-1",
+        )
+        .unwrap();
+        core.workspace
+            .create_cloud_space(
+                "sp-org",
+                "org-cloud-root",
+                "/workspace/org-repo",
+                Some("OrgRepo".into()),
+                "acme/org-repo",
+            )
+            .unwrap();
+        core.workspace
+            .create_chat_hosted(
+                "chat-personal-1",
+                Some("sp-org"),
+                Some("cloud-vm-1"),
+                Some("cloud-vm-1"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        core.org_sync.seed_shares_for_test(vec![make_share(
+            "chat-org-share",
+            "org-cloud-vm-9",
+            SessionHostKind::OrgCloud,
+            Some("sp-org"),
+        )]);
+        let rpc = core.rpc_service();
+
+        // 1. Personal vs Org scope routing for CloudStatus & VaultStatus & OrgCloudMemberUsage & SetMemberCap
+        let RpcReply::Value(personal_v) = rpc
+            .handle(methods::CLOUD_STATUS, serde_json::json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("expected personal CloudStatus");
+        };
+        let personal_status: CloudStatus = serde_json::from_value(personal_v).unwrap();
+        assert_eq!(personal_status.device_id.as_deref(), Some("cloud-personal"));
+
+        let RpcReply::Value(org_v) = rpc
+            .handle(methods::CLOUD_STATUS, serde_json::json!({ "scope": "org" }))
+            .await
+            .unwrap()
+        else {
+            panic!("expected org CloudStatus");
+        };
+        let org_status: CloudStatus = serde_json::from_value(org_v).unwrap();
+        assert_eq!(org_status.scope, Some(CloudScope::Org));
+        assert_eq!(org_status.org_cloud_enabled, Some(true));
+        assert_eq!(org_status.is_admin, Some(true));
+        assert_eq!(org_status.member_monthly_credits, Some(40.0));
+        assert_eq!(org_status.member_monthly_cap, Some(1000.0));
+
+        let RpcReply::Value(usage_v) = rpc
+            .handle(
+                methods::ORG_CLOUD_MEMBER_USAGE,
+                serde_json::json!({ "month": "2026-12" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected OrgCloudUsageSummary");
+        };
+        let usage: OrgCloudUsageSummary = serde_json::from_value(usage_v).unwrap();
+        assert_eq!(usage.members[0].user_id, "u-1");
+
+        let RpcReply::Value(cap_v) = rpc
+            .handle(
+                methods::ORG_CLOUD_SET_MEMBER_CAP,
+                serde_json::json!({ "userId": "u-1", "monthlyCreditCap": 2000 }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected capped OrgCloudUsageSummary");
+        };
+        let capped: OrgCloudUsageSummary = serde_json::from_value(cap_v).unwrap();
+        assert_eq!(capped.members[0].cap, Some(2000.0));
+
+        // 2. OrgVaultEnrollDevice generates/reuses vault-device-key and enrolls local device_id.
+        let RpcReply::Value(enroll_v) = rpc
+            .handle(methods::ORG_VAULT_ENROLL_DEVICE, serde_json::json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("expected VaultStatus");
+        };
+        let enrolled: VaultStatus = serde_json::from_value(enroll_v).unwrap();
+        assert_eq!(enrolled.scope, Some(CloudScope::Org));
+        assert_eq!(enrolled.allow_local_vault_leases, Some(true));
+        assert_eq!(enrolled.devices[0].device_id, core.device_id);
+        let expected_pub = crate::mcp_servers::vault_client::LaptopDeviceKey::new(
+            root.path(),
+            &core.device_id,
+        )
+        .public_key_b64url()
+        .unwrap();
+        assert!(
+            seen.lock().unwrap().iter().any(|(m, p, b)| {
+                m == "POST"
+                    && p == "/vault/org/org-1/devices/enroll"
+                    && b["deviceId"] == core.device_id
+                    && b["kind"] == "laptop"
+                    && b["publicKey"] == expected_pub
+            }),
+            "enroll must reuse vault-device-key public key"
+        );
+
+        // 3. Mutate::CreateChat with cloudScope="org" & ForkChat with target.scope="org"
+        let RpcReply::Value(created_v) = rpc
+            .handle(
+                methods::MUTATE,
+                serde_json::json!({
+                    "op": "createChat",
+                    "chatId": "chat-org-1",
+                    "spaceId": "sp-org",
+                    "cloud": true,
+                    "cloudScope": "org"
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected CreateChat reply");
+        };
+        assert_eq!(created_v["deviceId"], "org-cloud-vm-1");
+        assert!(zeron_proto::is_org_cloud_device(
+            created_v["deviceId"].as_str().unwrap()
+        ));
+
+        let src_doc = core.doc_host.open("chat-org-1").unwrap();
+        src_doc
+            .doc()
+            .push_message(&zeron_doc::SessionMessageEntry {
+                id: "m1".into(),
+                role: zeron_doc::MessageRole::User,
+                parts: vec![zeron_doc::MessagePart::Text {
+                    id: "p1".into(),
+                    text: "Hello Org Cloud".into(),
+                }],
+                created_at: 100,
+                device_id: "org-cloud-vm-1".into(),
+                status: Some(zeron_doc::MessageStatus::Complete),
+                continuation_of: None,
+                duration_ms: None,
+                author_user_id: None,
+                author_name: None,
+            })
+            .unwrap();
+        let RpcReply::Value(fork_v) = rpc
+            .handle(
+                methods::FORK_CHAT,
+                serde_json::json!({
+                    "sourceChatId": "chat-org-1",
+                    "target": {
+                        "kind": "cloud",
+                        "repoUrl": "acme/org-repo",
+                        "branch": "main",
+                        "scope": "org"
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected ForkChat reply");
+        };
+        let fork_res: ForkChatResult = serde_json::from_value(fork_v).unwrap();
+        assert_eq!(fork_res.chat.device_id, "org-cloud-vm-1");
+
+        // 4. Session lifecycle auto-detects Org scope when scope is omitted, while cloud-* uses personal.
+        for (method, params) in [
+            (methods::CLOUD_SESSION_WAKE, serde_json::json!({ "chatId": "chat-org-1" })),
+            (methods::CLOUD_SESSION_SLEEP, serde_json::json!({ "chatId": "chat-org-1" })),
+            (methods::CLOUD_SESSION_RETRY, serde_json::json!({ "chatId": "chat-org-1" })),
+            (
+                methods::CLOUD_SESSION_SET_REACH,
+                serde_json::json!({ "chatId": "chat-org-1", "reach": "isolated" }),
+            ),
+            (
+                methods::CLOUD_SESSION_WAKE,
+                serde_json::json!({ "chatId": "chat-org-share" }),
+            ),
+            (methods::CLOUD_SESSION_DELETE, serde_json::json!({ "chatId": "chat-org-1" })),
+            (methods::CLOUD_SESSION_WAKE, serde_json::json!({ "chatId": "chat-personal-1" })),
+        ] {
+            rpc.handle(method, params).await.unwrap();
+        }
+        {
+            let log = seen.lock().unwrap();
+            for expected_path in [
+                "/cloud/org/org-1/sessions/chat-org-1/wake",
+                "/cloud/org/org-1/sessions/chat-org-1/sleep",
+                "/cloud/org/org-1/sessions/chat-org-1/retry",
+                "/cloud/org/org-1/sessions/chat-org-1/reach",
+                "/cloud/org/org-1/sessions/chat-org-share/wake",
+                "/cloud/org/org-1/sessions/chat-org-1",
+                "/cloud/org-1/sessions/chat-personal-1/wake",
+            ] {
+                assert!(
+                    log.iter().any(|(_, p, _)| p == expected_path),
+                    "expected {expected_path} in {log:?}"
+                );
+            }
+        }
+
+        // 5. UPDATE_CHAT_SHARE resolves OrgCloud vs PersonalCloud by device prefix.
+        let RpcReply::Value(org_share) = rpc
+            .handle(
+                methods::UPDATE_CHAT_SHARE,
+                serde_json::json!({ "chatId": "chat-org-1", "orgRole": "driver" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected org UpdateChatShare");
+        };
+        assert_eq!(org_share["share"]["hostKind"], "org_cloud");
+        let RpcReply::Value(personal_share) = rpc
+            .handle(
+                methods::UPDATE_CHAT_SHARE,
+                serde_json::json!({ "chatId": "chat-personal-1", "orgRole": "driver" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected personal UpdateChatShare");
+        };
+        assert_eq!(personal_share["share"]["hostKind"], "personal_cloud");
+
+        // 6. ListGithubRepos & ListCloudBranches accept scope="org"
+        rpc.handle(methods::LIST_GITHUB_REPOS, serde_json::json!({ "scope": "org" }))
+            .await
+            .unwrap();
+        let RpcReply::Value(branches_v) = rpc
+            .handle(
+                methods::LIST_CLOUD_BRANCHES,
+                serde_json::json!({ "repo": "acme/org-repo", "defaultBranch": "main", "scope": "org" }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected branches");
+        };
+        assert_eq!(branches_v[0]["name"], "main");
+
+        // 7. Structured error code preserved over RPC
+        let Err(err) = rpc
+            .handle(
+                methods::CLOUD_SESSION_WAKE,
+                serde_json::json!({ "chatId": "chat-cap", "scope": "org" }),
+            )
+            .await
+        else {
+            panic!("expected member_spend_cap_exceeded error");
+        };
+        assert!(err.to_string().contains("member_spend_cap_exceeded"), "{err}");
+
+        // 8. Caller::Peer exclusion (even with grant=None) on all Org Cloud/Vault/Billing RPCs
+        for (method, params) in [
+            (methods::ORG_CLOUD_MEMBER_USAGE, serde_json::json!({})),
+            (
+                methods::ORG_CLOUD_SET_MEMBER_CAP,
+                serde_json::json!({ "userId": "u-1", "monthlyCreditCap": 100 }),
+            ),
+            (methods::ORG_VAULT_ENROLL_DEVICE, serde_json::json!({})),
+            (methods::CLOUD_STATUS, serde_json::json!({ "scope": "org" })),
+            (methods::BILLING_STATUS, serde_json::json!({ "scope": "org" })),
+            (methods::VAULT_STATUS, serde_json::json!({ "scope": "org" })),
+            (methods::LIST_GITHUB_REPOS, serde_json::json!({ "scope": "org" })),
+            (
+                methods::LIST_CLOUD_BRANCHES,
+                serde_json::json!({ "repo": "acme/org-repo", "scope": "org" }),
+            ),
+            (methods::LIST_AGENT_ACCOUNTS, serde_json::json!({ "scope": "org" })),
+            (
+                methods::CLOUD_SESSION_WAKE,
+                serde_json::json!({ "chatId": "chat-org-1" }),
+            ),
+        ] {
+            let res = zeron_rpc::with_caller(
+                zeron_rpc::Caller::Peer {
+                    device: Some("peer-dev".into()),
+                    grant: None,
+                },
+                rpc.handle(method, params),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(RpcError::PermissionDenied(_))),
+                "{method} must reject Caller::Peer"
+            );
+        }
+
         core.shutdown().await;
         server.abort();
     }

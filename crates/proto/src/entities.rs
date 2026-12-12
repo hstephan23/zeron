@@ -1979,6 +1979,8 @@ pub enum ForkTarget {
         repo_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+        #[serde(default)]
+        scope: crate::CloudScope,
     },
 }
 
@@ -2938,6 +2940,22 @@ mod org_policy_tests {
             ForkTarget::Cloud {
                 repo_url: Some("https://github.com/org/repo".into()),
                 branch: None,
+                scope: crate::CloudScope::Personal,
+            }
+        );
+        let org_cloud_target: ForkTarget = serde_json::from_value(serde_json::json!({
+            "kind": "cloud",
+            "repoUrl": "https://github.com/org/repo",
+            "branch": "main",
+            "scope": "org"
+        }))
+        .unwrap();
+        assert_eq!(
+            org_cloud_target,
+            ForkTarget::Cloud {
+                repo_url: Some("https://github.com/org/repo".into()),
+                branch: Some("main".into()),
+                scope: crate::CloudScope::Org,
             }
         );
     }

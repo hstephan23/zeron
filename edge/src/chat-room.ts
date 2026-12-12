@@ -223,6 +223,10 @@ export class ChatRoom implements DurableObject {
       return this.handleAclSync(request);
     }
 
+    if (url.pathname === "/transfer-owner" && request.method === "POST") {
+      return this.handleTransferOwner(request);
+    }
+
     if (url.pathname === RUNNER_DROP_PATH && request.method === "POST") {
       if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
       const drop = parseDrop(await request.json().catch(() => null));
@@ -1717,7 +1721,7 @@ export class ChatRoom implements DurableObject {
     }
 
     this.ctx.storage.transactionSync(() => {
-      if (!owner) setMeta(sql, "owner", ownerUserId);
+      if (!owner || hostKind === "org_cloud") setMeta(sql, "owner", ownerUserId);
       if (chatId && !getMeta(sql, "chatId")) setMeta(sql, "chatId", chatId);
       setMeta(
         sql,
@@ -1816,6 +1820,43 @@ export class ChatRoom implements DurableObject {
     }
 
     return json({ ok: true });
+  }
+
+  private async handleTransferOwner(request: Request): Promise<Response> {
+    let raw: unknown;
+    try {
+      raw = await request.json();
+    } catch {
+      return json({ error: "invalid" }, 400);
+    }
+    if (!isPlainObject(raw)) return json({ error: "invalid" }, 400);
+    const newOwnerUserId = typeof raw.newOwnerUserId === "string" ? raw.newOwnerUserId : "";
+    const oldOwnerUserId = typeof raw.oldOwnerUserId === "string" ? raw.oldOwnerUserId : undefined;
+    if (!newOwnerUserId) return json({ error: "invalid" }, 400);
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      const currentOwner = getMeta(sql, "owner");
+      if (!currentOwner || !oldOwnerUserId || currentOwner === oldOwnerUserId) {
+        setMeta(sql, "owner", newOwnerUserId);
+      }
+      const existingAcl = this.readAclState();
+      if (existingAcl && (!oldOwnerUserId || existingAcl.ownerUserId === oldOwnerUserId)) {
+        setMeta(sql, ACL_STATE_META, JSON.stringify({ ...existingAcl, ownerUserId: newOwnerUserId }));
+      }
+    });
+    let closed = 0;
+    if (oldOwnerUserId) {
+      for (const ws of this.ctx.getWebSockets()) {
+        const sock = ws.deserializeAttachment() as SocketState | null;
+        if (!sock || sock.userId !== oldOwnerUserId) continue;
+        try {
+          ws.close(4403, "membership_revoked");
+          closed += 1;
+        } catch {
+        }
+      }
+    }
+    return json({ ok: true, owner: newOwnerUserId, closed });
   }
 
   private commentsAfter(afterSeq: number): { comments: SessionComment[]; headSeq: number } {

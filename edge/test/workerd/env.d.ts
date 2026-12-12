@@ -8,6 +8,7 @@ declare module "cloudflare:test" {
     PREVIEW_ROOMS: DurableObjectNamespace;
     REGISTRY_ROOMS: DurableObjectNamespace;
     CLOUD_ACCOUNTS: DurableObjectNamespace<import("../../src/cloud/cloud-account").CloudAccount>;
+    ORG_CLOUD_ACCOUNTS: DurableObjectNamespace<import("../../src/cloud/org-cloud-account").OrgCloudAccount>;
     CLOUD_INDEX: DurableObjectNamespace<import("../../src/cloud/cloud-index").CloudIndex>;
     USER_DIRECTORY?: DurableObjectNamespace<import("../../src/user-directory").UserDirectory>;
     ORG_ROOMS: DurableObjectNamespace<import("../../src/org-room").OrgRoom>;
