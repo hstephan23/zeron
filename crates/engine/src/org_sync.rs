@@ -839,6 +839,13 @@ impl OrgSync {
         );
     }
 
+    pub fn seed_policies_for_test(&self, org_id: Option<&str>, policies: OrgPolicies) {
+        if let Some(org) = org_id.map(str::trim).filter(|o| !o.is_empty()) {
+            *lock(&self.inner.org_id) = Some(org.to_owned());
+        }
+        self.inner.policies_tx.send_replace(policies);
+    }
+
     pub fn share_for(&self, chat_id: &str) -> Option<ShareSummary> {
         let shares = self.inner.shares_tx.borrow();
         if let Some(direct) = shares.iter().find(|s| s.chat_id == chat_id) {

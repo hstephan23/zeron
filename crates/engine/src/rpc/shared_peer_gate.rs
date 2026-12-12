@@ -872,6 +872,7 @@ mod tests {
                 methods::ORG_CATALOG_INSTALL,
                 json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
             ),
+            (methods::GET_ORG_POLICIES, json!({})),
         ] {
             let err = rpc
                 .shared_peer_gate(method, params, &local_driver)

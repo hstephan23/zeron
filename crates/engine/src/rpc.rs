@@ -7432,6 +7432,18 @@ impl RpcService for EngineRpc {
                     self.org_sync.watch_shares_feed(),
                 )))
             }
+            methods::GET_ORG_POLICIES => {
+                if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { .. }) {
+                    return Err(RpcError::PermissionDenied(
+                        "GetOrgPolicies is not permitted for peers".into(),
+                    ));
+                }
+                RpcReply::value(&serde_json::json!({
+                    "orgId": self.org_sync.active_org_id(),
+                    "state": self.org_sync.shares_feed_snapshot().state,
+                    "policies": self.org_sync.policies_snapshot(),
+                }))
+            }
             methods::GET_CHAT_SHARE => {
                 let p: ChatParams = parse_params(params)?;
                 let share = match self.org_sync.get_share(&p.chat_id).await {
@@ -12262,6 +12274,7 @@ mod m3_tests {
                 methods::ORG_CATALOG_INSTALL,
                 serde_json::json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
             ),
+            (methods::GET_ORG_POLICIES, serde_json::json!({})),
         ] {
             let res = zeron_rpc::with_caller(
                 zeron_rpc::Caller::Peer {
@@ -12279,5 +12292,86 @@ mod m3_tests {
 
         core.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_org_policies_returns_snapshot_for_local_and_agent_and_refuses_peer() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::default_registry());
+        let core = crate::EngineCore::assemble(
+            root.path(),
+            registry,
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        let policies = zeron_proto::OrgPolicies {
+            allow_whole_org_share: false,
+            allow_local_host_drivers: false,
+            allow_local_vault_leases: true,
+            default_local_approval_owner_only: true,
+            org_cloud_enabled: true,
+            org_cloud_member_monthly_credit_cap: Some(2500),
+        };
+        core.org_sync.seed_policies_for_test(Some("org-m6"), policies.clone());
+        core.org_sync.seed_shares_for_test(Vec::new());
+        let rpc = core.rpc_service();
+
+        let RpcReply::Value(local_val) = rpc
+            .handle(methods::GET_ORG_POLICIES, serde_json::json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("expected value reply");
+        };
+        assert_eq!(local_val["orgId"], "org-m6");
+        assert_eq!(local_val["state"], "ready");
+        let decoded: zeron_proto::OrgPolicies =
+            serde_json::from_value(local_val["policies"].clone()).unwrap();
+        assert_eq!(decoded, policies);
+
+        let RpcReply::Value(agent_val) = zeron_rpc::with_caller(
+            zeron_rpc::Caller::Agent {
+                chat: Some("chat-1".into()),
+            },
+            rpc.handle(methods::GET_ORG_POLICIES, serde_json::json!({})),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected value reply for agent");
+        };
+        assert_eq!(agent_val, local_val);
+
+        for grant in [
+            None,
+            Some(zeron_proto::SharedPeerGrant {
+                user_id: "u-peer".into(),
+                org_id: "org-m6".into(),
+                chat_id: "chat-1".into(),
+                root_chat_id: "chat-1".into(),
+                space_id: None,
+                role: zeron_proto::ShareRole::Driver,
+                host_kind: zeron_proto::SessionHostKind::Local,
+                allow_file_write: false,
+                allow_terminal: false,
+                owner_only_approvals: true,
+            }),
+        ] {
+            let err = zeron_rpc::with_caller(
+                zeron_rpc::Caller::Peer {
+                    device: Some("peer-dev".into()),
+                    grant,
+                },
+                rpc.handle(methods::GET_ORG_POLICIES, serde_json::json!({})),
+            )
+            .await;
+            assert!(
+                matches!(err, Err(RpcError::PermissionDenied(_))),
+                "GetOrgPolicies must refuse Caller::Peer"
+            );
+        }
+
+        core.shutdown().await;
     }
 }

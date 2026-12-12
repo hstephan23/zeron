@@ -30,6 +30,8 @@ struct Room {
     checkpoint: Option<Checkpoint>,
     hellos: Vec<serde_json::Value>,
     wakes: usize,
+    comments: Vec<zeron_proto::SessionComment>,
+    comment_seq: u64,
 }
 
 #[derive(Clone)]
@@ -46,6 +48,12 @@ struct RelayOut {
     to: Option<String>,
     skip: Vec<String>,
     frame: Vec<u8>,
+}
+
+#[derive(Clone)]
+enum OrgOut {
+    Msg(serde_json::Value),
+    Close(u16, String),
 }
 
 struct Shared {
@@ -71,6 +79,11 @@ struct Shared {
     store_statuses: Mutex<std::collections::VecDeque<u16>>,
     store_puts: Mutex<Vec<String>>,
     stored: Mutex<HashMap<String, Vec<u8>>>,
+    org_policies: Mutex<zeron_proto::OrgPolicies>,
+    org_shares: Mutex<HashMap<String, zeron_proto::ShareSummary>>,
+    org_forbidden: Mutex<bool>,
+    org_tx: broadcast::Sender<OrgOut>,
+    chat_event_tx: broadcast::Sender<(String, Vec<u8>)>,
 }
 
 enum Out {
@@ -121,6 +134,11 @@ impl MockEdge {
             store_statuses: Mutex::new(std::collections::VecDeque::new()),
             store_puts: Mutex::new(Vec::new()),
             stored: Mutex::new(HashMap::new()),
+            org_policies: Mutex::new(zeron_proto::OrgPolicies::default()),
+            org_shares: Mutex::new(HashMap::new()),
+            org_forbidden: Mutex::new(false),
+            org_tx: broadcast::channel(256).0,
+            chat_event_tx: broadcast::channel(512).0,
         });
         let accept_shared = shared.clone();
         let task = tokio::spawn(async move {
@@ -138,10 +156,12 @@ impl MockEdge {
                         shared.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     let mut first = [0u8; 4];
-                    if *shared.http.lock().unwrap() && serve_plain_get(&mut stream, &shared).await {
+                    if serve_plain_get(&mut stream, &shared).await {
                         return;
                     }
-                    if stream.peek(&mut first).await.is_ok() && first[0] == b'P' {
+                    if stream.peek(&mut first).await.is_ok()
+                        && (first[0] == b'P' || first[0] == b'D')
+                    {
                         let mut request = Vec::new();
                         let mut buf = [0u8; 4096];
                         loop {
@@ -227,6 +247,8 @@ impl MockEdge {
                                     "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
                                 );
                                 let _ = stream.write_all(response.as_bytes()).await;
+                            } else if let Some(reply) = http_comments(&headers, &request[end + 4..end + 4 + length], &shared) {
+                                let _ = stream.write_all(&reply).await;
                             } else if *shared.http.lock().unwrap()
                                 && let Some(reply) = http_push(
                                     &headers,
@@ -235,6 +257,10 @@ impl MockEdge {
                                 )
                             {
                                 let _ = stream.write_all(&reply).await;
+                            } else {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
                             }
                             return;
                         }
@@ -261,6 +287,7 @@ impl MockEdge {
                             serve_relay(ws, device.to_string(), query, shared).await
                         }
                         ["registry", _, "ws"] => proxy(ws, &registry_url).await,
+                        ["org", org, "ws"] => serve_org(ws, org.to_string(), shared).await,
                         ["chat2", chat, "ws"] => {
                             if *shared.refuse_chat.lock().unwrap() {
                                 return;
@@ -358,6 +385,107 @@ impl MockEdge {
 
     pub fn store_puts(&self) -> usize {
         self.shared.store_puts.lock().unwrap().len()
+    }
+
+    pub fn set_org_policies(&self, policies: zeron_proto::OrgPolicies) {
+        *self.shared.org_policies.lock().unwrap() = policies.clone();
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "policy_update",
+            "policies": policies,
+        })));
+    }
+
+    pub fn upsert_org_share(&self, share: zeron_proto::ShareSummary) {
+        self.shared
+            .org_shares
+            .lock()
+            .unwrap()
+            .insert(share.chat_id.clone(), share.clone());
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "share_upsert",
+            "share": share,
+        })));
+    }
+
+    pub fn remove_org_share(&self, chat_id: &str) {
+        self.shared.org_shares.lock().unwrap().remove(chat_id);
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "share_remove",
+            "chatId": chat_id,
+        })));
+    }
+
+    pub fn revoke_org_member(&self, user_id: &str, epoch: u64) {
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "member_revoked",
+            "userId": user_id,
+            "epoch": epoch,
+        })));
+    }
+
+    pub fn close_org_forbidden(&self) {
+        *self.shared.org_forbidden.lock().unwrap() = true;
+        let _ = self
+            .shared
+            .org_tx
+            .send(OrgOut::Close(4403, "forbidden".into()));
+    }
+
+    pub fn inject_chat_comments(&self, chat: &str, comments: Vec<zeron_proto::SessionComment>) {
+        let head_seq = {
+            let mut rooms = self.shared.rooms.lock().unwrap();
+            let room = rooms.entry(chat.to_owned()).or_default();
+            for comment in &comments {
+                room.comment_seq = room.comment_seq.max(comment.watermark());
+                if let Some(existing) = room.comments.iter_mut().find(|c| c.id == comment.id) {
+                    *existing = comment.clone();
+                } else {
+                    room.comments.push(comment.clone());
+                }
+            }
+            room.comment_seq
+        };
+        let payload = serde_json::to_vec(&chat_frames::CommentsSyncPayload {
+            comments,
+            head_seq,
+        })
+        .unwrap();
+        let frame = chat_frames::encode(
+            frame_type::COMMENTS_SYNC,
+            &chat_frames::CommentsSyncHeader {
+                head_seq,
+                after_seq: None,
+                count: None,
+            },
+            &payload,
+        );
+        let _ = self.shared.chat_event_tx.send((chat.to_owned(), frame));
+    }
+
+    pub fn inject_chat_presence(
+        &self,
+        chat: &str,
+        user_id: &str,
+        device_id: &str,
+        state: zeron_proto::PresenceState,
+        role: Option<zeron_proto::ShareRole>,
+    ) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let role_str = role.map(|r| {
+            serde_json::to_value(r)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "viewer".into())
+        });
+        let header = json!({
+            "device": device_id,
+            "at": now,
+            "userId": user_id,
+            "state": state.as_str(),
+            "role": role_str,
+        });
+        let frame = chat_frames::encode(frame_type::PRESENCE, &header, &[]);
+        let _ = self.shared.chat_event_tx.send((chat.to_owned(), frame));
     }
 
     pub fn nudge_status(&self, status: u16) {
@@ -517,9 +645,38 @@ async fn serve_plain_get(stream: &mut tokio::net::TcpStream, shared: &Shared) ->
     let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
     let (path, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let is_comments = matches!(parts.as_slice(), ["chat2", _, "comments"]);
+    if !*shared.http.lock().unwrap() && !is_comments {
+        return false;
+    }
     let mut buf = [0u8; 4096];
     let _ = stream.read(&mut buf).await;
     let (status, body) = match parts.as_slice() {
+        ["chat2", chat, "comments"] => {
+            let after = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("afterSeq="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let (head_seq, comments) = {
+                let rooms = shared.rooms.lock().unwrap();
+                let room = rooms.get(*chat);
+                let head_seq = room.map_or(0, |r| r.comment_seq);
+                let comments: Vec<_> = room
+                    .map(|r| {
+                        r.comments
+                            .iter()
+                            .filter(|c| c.watermark() > after)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (head_seq, comments)
+            };
+            let json = serde_json::to_vec(&json!({ "comments": comments, "headSeq": head_seq }))
+                .unwrap();
+            (200, json)
+        }
         ["chat2", chat, "checkpoint"] => {
             let found = shared
                 .rooms
@@ -667,6 +824,7 @@ async fn serve_chat(ws: Ws, chat: String, shared: Arc<Shared>) {
     let mut broadcasts = shared.tx.subscribe();
     let mut relayed = shared.relay_tx.subscribe();
     let mut kicks = shared.kick_tx.subscribe();
+    let mut chat_events = shared.chat_event_tx.subscribe();
     let mut device = String::new();
     let mut joined = false;
     let mut relay = false;
@@ -865,6 +1023,64 @@ async fn serve_chat(ws: Ws, chat: String, shared: Arc<Shared>) {
                             room.queue.retain(|row| !ids.contains(&row.batch_id));
                         }
                     }
+                    frame_type::PRESENCE => {
+                        let at = frame.header["at"]
+                            .as_i64()
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                        let state = frame.header["state"].as_str().map(str::to_owned);
+                        if !device.is_empty() && state.is_some() {
+                            let role = shared
+                                .org_shares
+                                .lock()
+                                .unwrap()
+                                .get(&chat)
+                                .and_then(|s| s.members.first().map(|m| m.role));
+                            let header = json!({
+                                "device": device,
+                                "at": at,
+                                "userId": "user-1",
+                                "state": state,
+                                "role": role.map(|_| "driver"),
+                            });
+                            let out = chat_frames::encode(frame_type::PRESENCE, &header, &[]);
+                            let _ = shared.chat_event_tx.send((chat.clone(), out));
+                        }
+                    }
+                    frame_type::COMMENTS_SYNC => {
+                        let after_seq = frame.header["afterSeq"].as_u64().unwrap_or(0);
+                        let (head_seq, comments) = {
+                            let rooms = shared.rooms.lock().unwrap();
+                            let room = rooms.get(&chat);
+                            let head_seq = room.map_or(0, |r| r.comment_seq);
+                            let comments: Vec<_> = room
+                                .map(|r| {
+                                    r.comments
+                                        .iter()
+                                        .filter(|c| c.watermark() > after_seq)
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (head_seq, comments)
+                        };
+                        let payload = serde_json::to_vec(&chat_frames::CommentsSyncPayload {
+                            comments,
+                            head_seq,
+                        })
+                        .unwrap();
+                        let reply = chat_frames::encode(
+                            frame_type::COMMENTS_SYNC,
+                            &chat_frames::CommentsSyncHeader {
+                                head_seq,
+                                after_seq: Some(after_seq),
+                                count: None,
+                            },
+                            &payload,
+                        );
+                        if tx.send(Message::Binary(reply)).await.is_err() {
+                            break;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -892,6 +1108,15 @@ async fn serve_chat(ws: Ws, chat: String, shared: Arc<Shared>) {
                     continue;
                 }
                 if tx.send(Message::Binary(row_frame(&row))).await.is_err() {
+                    break;
+                }
+            }
+            ev = chat_events.recv() => {
+                let Ok((room, frame)) = ev else { continue };
+                if room != chat {
+                    continue;
+                }
+                if tx.send(Message::Binary(frame)).await.is_err() {
                     break;
                 }
             }
@@ -1015,4 +1240,222 @@ async fn serve_relay(ws: Ws, device: String, query: HashMap<String, String>, sha
         }
     }
     writer.abort();
+}
+
+async fn serve_org(ws: Ws, org: String, shared: Arc<Shared>) {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    if *shared.org_forbidden.lock().unwrap() {
+        let mut ws = ws;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Library(4403),
+                reason: "forbidden".into(),
+            }))
+            .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await;
+        return;
+    }
+
+    let (mut tx, mut rx) = ws.split();
+    let mut events = shared.org_tx.subscribe();
+    let hello = {
+        let policies = shared.org_policies.lock().unwrap().clone();
+        let shares: Vec<_> = shared.org_shares.lock().unwrap().values().cloned().collect();
+        json!({
+            "type": "hello",
+            "orgId": org,
+            "policies": policies,
+            "shares": shares,
+            "revocationEpoch": 0,
+            "unreadNotifications": [],
+            "signingKeys": [],
+            "catalogItems": [],
+        })
+    };
+    if tx.send(Message::Text(hello.to_string().into())).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            msg = rx.next() => {
+                match msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Text(t))) if t.as_str() == "ping" => {
+                        let _ = tx.send(Message::Text("pong".into())).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            out = events.recv() => {
+                match out {
+                    Ok(OrgOut::Msg(val)) => {
+                        if tx.send(Message::Text(val.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(OrgOut::Close(code, reason)) => {
+                        if let Ok(mut ws) = tx.reunite(rx) {
+                            let _ = ws
+                                .close(Some(CloseFrame {
+                                    code: CloseCode::Library(code),
+                                    reason: reason.into(),
+                                }))
+                                .await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(200),
+                                ws.next(),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn http_comments(headers: &str, body: &[u8], shared: &Shared) -> Option<Vec<u8>> {
+    let line = headers.lines().next()?;
+    let mut parts_iter = line.split_whitespace();
+    let method = parts_iter.next()?;
+    let target = parts_iter.next()?;
+    let path = target.split('?').next().unwrap_or(target);
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let now = chrono::Utc::now().timestamp_millis();
+    match (method, segments.as_slice()) {
+        ("POST", ["chat2", chat, "comments"]) => {
+            let input: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let body_text = input["body"].as_str().unwrap_or_default().to_owned();
+            let reply_to = input["replyToMessageId"].as_str().map(str::to_owned);
+            let comment = {
+                let mut rooms = shared.rooms.lock().unwrap();
+                let room = rooms.entry((*chat).to_owned()).or_default();
+                room.comment_seq += 1;
+                let seq = room.comment_seq;
+                let c = zeron_proto::SessionComment {
+                    seq,
+                    rev_seq: None,
+                    id: format!("c-{seq}"),
+                    chat_id: (*chat).to_owned(),
+                    author_user_id: "user-1".into(),
+                    body: body_text,
+                    reply_to_message_id: reply_to,
+                    mentions: Vec::new(),
+                    created_at: now,
+                    edited_at: None,
+                    deleted_at: None,
+                };
+                room.comments.push(c.clone());
+                c
+            };
+            let payload = serde_json::to_vec(&chat_frames::CommentEventPayload {
+                op: "add".into(),
+                comment: comment.clone(),
+            })
+            .unwrap();
+            let frame = chat_frames::encode(
+                frame_type::COMMENT_EVENT,
+                &chat_frames::CommentEventHeader {
+                    op: "add".into(),
+                    seq: Some(comment.seq),
+                    id: Some(comment.id.clone()),
+                    client_id: None,
+                },
+                &payload,
+            );
+            let _ = shared.chat_event_tx.send(((*chat).to_owned(), frame));
+            let resp_body = serde_json::to_vec(&json!({ "comment": comment })).unwrap();
+            Some(http_json(201, &resp_body))
+        }
+        ("PATCH", ["chat2", chat, "comments", comment_id]) => {
+            let input: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let body_text = input["body"].as_str().unwrap_or_default().to_owned();
+            let updated = {
+                let mut rooms = shared.rooms.lock().unwrap();
+                let room = rooms.entry((*chat).to_owned()).or_default();
+                room.comment_seq += 1;
+                let seq = room.comment_seq;
+                room.comments.iter_mut().find(|c| c.id == *comment_id).map(|c| {
+                    c.body = body_text;
+                    c.edited_at = Some(now);
+                    c.rev_seq = Some(seq);
+                    c.clone()
+                })
+            };
+            let Some(comment) = updated else {
+                return Some(http_json(404, b"{}"));
+            };
+            let payload = serde_json::to_vec(&chat_frames::CommentEventPayload {
+                op: "edit".into(),
+                comment: comment.clone(),
+            })
+            .unwrap();
+            let frame = chat_frames::encode(
+                frame_type::COMMENT_EVENT,
+                &chat_frames::CommentEventHeader {
+                    op: "edit".into(),
+                    seq: comment.rev_seq,
+                    id: Some(comment.id.clone()),
+                    client_id: None,
+                },
+                &payload,
+            );
+            let _ = shared.chat_event_tx.send(((*chat).to_owned(), frame));
+            let resp_body = serde_json::to_vec(&json!({ "comment": comment })).unwrap();
+            Some(http_json(200, &resp_body))
+        }
+        ("DELETE", ["chat2", chat, "comments", comment_id]) => {
+            let deleted = {
+                let mut rooms = shared.rooms.lock().unwrap();
+                let room = rooms.entry((*chat).to_owned()).or_default();
+                room.comment_seq += 1;
+                let seq = room.comment_seq;
+                room.comments.iter_mut().find(|c| c.id == *comment_id).map(|c| {
+                    c.deleted_at = Some(now);
+                    c.rev_seq = Some(seq);
+                    c.clone()
+                })
+            };
+            let Some(comment) = deleted else {
+                return Some(http_json(404, b"{}"));
+            };
+            let payload = serde_json::to_vec(&chat_frames::CommentEventPayload {
+                op: "delete".into(),
+                comment: comment.clone(),
+            })
+            .unwrap();
+            let frame = chat_frames::encode(
+                frame_type::COMMENT_EVENT,
+                &chat_frames::CommentEventHeader {
+                    op: "delete".into(),
+                    seq: comment.rev_seq,
+                    id: Some(comment.id.clone()),
+                    client_id: None,
+                },
+                &payload,
+            );
+            let _ = shared.chat_event_tx.send(((*chat).to_owned(), frame));
+            let resp_body = serde_json::to_vec(&json!({ "comment": comment })).unwrap();
+            Some(http_json(200, &resp_body))
+        }
+        _ => None,
+    }
+}
+
+fn http_json(status: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
 }

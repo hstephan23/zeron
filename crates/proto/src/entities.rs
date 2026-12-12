@@ -1802,6 +1802,102 @@ pub struct ShareSummary {
 }
 
 impl ShareSummary {
+    pub fn effective_role(&self, current_user_id: Option<&str>) -> ShareRole {
+        if self.role != ShareRole::Unknown {
+            return self.role;
+        }
+        if let Some(uid) = current_user_id {
+            if self.owner_user_id == uid {
+                return ShareRole::Owner;
+            }
+            if let Some(member) = self.members.iter().find(|m| m.user_id == uid) {
+                return member.role;
+            }
+        }
+        match self.org_role {
+            OrgShareRole::Driver => ShareRole::Driver,
+            OrgShareRole::Viewer => ShareRole::Viewer,
+            OrgShareRole::None | OrgShareRole::Unknown => ShareRole::Unknown,
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.frozen || self.role.is_read_only()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SharedChatItem {
+    pub chat_id: String,
+    pub root_chat_id: String,
+    pub org_id: String,
+    pub title: String,
+    pub owner_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar: Option<String>,
+    pub host_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_device_name: Option<String>,
+    pub host_kind: SessionHostKind,
+    pub role: ShareRole,
+    pub org_role: OrgShareRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub frozen: bool,
+    pub local_terminal_opt_in: bool,
+    pub local_write_opt_in: bool,
+    pub owner_only_approvals: bool,
+    pub acl_version: u64,
+    pub last_activity_at: i64,
+    pub member_count: u32,
+}
+
+impl SharedChatItem {
+    pub fn from_share(
+        share: &ShareSummary,
+        current_user_id: Option<&str>,
+        host_device_name: Option<String>,
+    ) -> Self {
+        let role = share.effective_role(current_user_id);
+        Self {
+            chat_id: share.chat_id.clone(),
+            root_chat_id: share.root_chat_id.clone(),
+            org_id: share.org_id.clone(),
+            title: share.title.clone(),
+            owner_user_id: share.owner_user_id.clone(),
+            owner_name: None,
+            owner_avatar: None,
+            host_device_id: share.host_device_id.clone(),
+            host_device_name,
+            host_kind: share.host_kind,
+            role,
+            org_role: share.org_role,
+            space_id: share.space_id.clone(),
+            repo_id: share.repo_id.clone(),
+            github_repo: share.github_repo.clone(),
+            branch: share.branch.clone(),
+            status: None,
+            frozen: share.frozen,
+            local_terminal_opt_in: share.local_terminal_opt_in,
+            local_write_opt_in: share.local_write_opt_in,
+            owner_only_approvals: share.owner_only_approvals,
+            acl_version: share.acl_version,
+            last_activity_at: share.updated_at,
+            member_count: share.members.len() as u32,
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.frozen || self.role.is_read_only()
     }
@@ -2956,6 +3052,389 @@ mod org_policy_tests {
                 repo_url: Some("https://github.com/org/repo".into()),
                 branch: Some("main".into()),
                 scope: crate::CloudScope::Org,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod cross_version_compat_tests {
+    use chrono::Utc;
+    use serde::Deserialize;
+
+    #[test]
+    fn all_m1_through_m6_entities_are_exported_at_crate_root() {
+        let _: fn() -> (
+            crate::ShareRole,
+            crate::OrgShareRole,
+            crate::SessionHostKind,
+            crate::ShareSummary,
+            crate::SharedChatItem,
+            crate::SessionComment,
+            crate::PresenceMember,
+            crate::PresenceState,
+            crate::OrgPolicies,
+            crate::OrgCatalogItem,
+            crate::OrgSigningKey,
+            crate::ForkTarget,
+            crate::ForkChatResult,
+            crate::CloudScope,
+            crate::SubscriptionState,
+        ) = || {
+            panic!("type-level export check only")
+        };
+    }
+
+    #[test]
+    fn legacy_payloads_missing_m1_to_m6_additive_fields_deserialize_with_defaults() {
+        let chat: crate::Chat = serde_json::from_value(serde_json::json!({
+            "id": "chat-legacy",
+            "deviceId": "dev-1",
+            "title": "Legacy chat",
+            "archived": false,
+            "cwd": "/repo",
+            "branch": "main",
+            "checkoutId": null,
+            "config": null,
+            "lastMessagePreview": null,
+            "lastMessageAt": null,
+            "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(chat.id, "chat-legacy");
+        assert_eq!(chat.room_gen, None);
+        assert_eq!(chat.parent_chat_id, None);
+        assert_eq!(chat.child_kind, None);
+        assert_eq!(chat.sleep, None);
+        assert_eq!(chat.source_context, None);
+
+        let session: crate::Session = serde_json::from_value(serde_json::json!({
+            "chatId": "chat-legacy",
+            "deviceId": "dev-1",
+            "status": "idle",
+            "startedAt": null,
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(session.running_subagents, 0);
+        assert!(session.background_tasks.is_empty());
+        assert!(session.waiting.is_none());
+        assert!(!session.blocked_on_wait);
+        assert!(session.last_turn_outcome.is_none());
+        assert!(session.terminal_activity.is_none());
+
+        let cloud_status: crate::CloudStatus = serde_json::from_value(serde_json::json!({
+            "state": "ready",
+            "available": true
+        }))
+        .unwrap();
+        assert_eq!(cloud_status.scope, None);
+        assert_eq!(cloud_status.org_cloud_enabled, None);
+        assert_eq!(cloud_status.is_admin, None);
+        assert_eq!(cloud_status.member_monthly_credits, None);
+        assert_eq!(cloud_status.member_monthly_cap, None);
+
+        let cloud_session: crate::CloudSession = serde_json::from_value(serde_json::json!({
+            "chatId": "c1",
+            "deviceId": "cloud-1",
+            "spaceId": "s1",
+            "state": "ready",
+            "createdAt": 100
+        }))
+        .unwrap();
+        assert_eq!(cloud_session.created_by_user_id, None);
+        assert_eq!(cloud_session.scope, None);
+
+        let engine_info: crate::EngineInfo = serde_json::from_value(serde_json::json!({
+            "deviceId": "mac-1",
+            "workspaceScope": "local"
+        }))
+        .unwrap();
+        assert!(engine_info.capabilities.is_empty());
+        assert_eq!(engine_info.cursor_sdk_version, None);
+        assert_eq!(engine_info.build, None);
+
+        let share: crate::ShareSummary = serde_json::from_value(serde_json::json!({
+            "chatId": "c-shared",
+            "ownerUserId": "u-owner",
+            "hostDeviceId": "dev-host"
+        }))
+        .unwrap();
+        assert_eq!(share.role, crate::ShareRole::Unknown);
+        assert_eq!(share.org_role, crate::OrgShareRole::None);
+        assert_eq!(share.host_kind, crate::SessionHostKind::Unknown);
+        assert!(!share.frozen);
+        assert!(share.is_read_only());
+
+        let shared_item: crate::SharedChatItem = serde_json::from_value(serde_json::json!({
+            "chatId": "c-shared",
+            "title": "Shared"
+        }))
+        .unwrap();
+        assert_eq!(shared_item.role, crate::ShareRole::Unknown);
+        assert_eq!(shared_item.host_kind, crate::SessionHostKind::Unknown);
+        assert!(shared_item.is_read_only());
+
+        let comment: crate::SessionComment = serde_json::from_value(serde_json::json!({
+            "seq": 1,
+            "id": "cmt-1",
+            "chatId": "c-shared",
+            "authorUserId": "u1",
+            "body": "note",
+            "createdAt": 1000
+        }))
+        .unwrap();
+        assert_eq!(comment.rev_seq, None);
+        assert_eq!(comment.reply_to_message_id, None);
+        assert!(comment.mentions.is_empty());
+        assert_eq!(comment.edited_at, None);
+        assert_eq!(comment.deleted_at, None);
+    }
+
+    #[test]
+    fn current_payloads_with_all_m1_to_m6_fields_deserialize_into_older_client_structs() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyChat {
+            id: String,
+            device_id: String,
+            title: Option<String>,
+            archived: bool,
+            created_at: chrono::DateTime<Utc>,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacySession {
+            chat_id: String,
+            device_id: String,
+            status: crate::SessionStatus,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyCloudStatus {
+            state: crate::CloudState,
+            available: bool,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyEngineInfo {
+            device_id: String,
+            workspace_scope: crate::WorkspaceScope,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyShareSummary {
+            chat_id: String,
+            org_id: String,
+            owner_user_id: String,
+            title: String,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacySessionComment {
+            seq: u64,
+            id: String,
+            author_user_id: String,
+            body: String,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyPresenceMember {
+            user_id: String,
+            device_id: String,
+            updated_at: i64,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum LegacyForkTarget {
+            #[serde(rename_all = "camelCase")]
+            Cloud {
+                repo_url: Option<String>,
+                branch: Option<String>,
+            },
+        }
+
+        let now = Utc::now();
+        let current_chat = crate::Chat {
+            id: "c1".into(),
+            device_id: "org-cloud-1".into(),
+            title: Some("Current chat".into()),
+            archived: false,
+            cwd: Some("/home/user/repo".into()),
+            branch: Some("main".into()),
+            checkout_id: Some("co-1".into()),
+            source_context: Some(crate::ConversationSourceContext {
+                checkout_id: "co-1".into(),
+                repo_root: "/home/user/repo".into(),
+                cwd: "/home/user/repo".into(),
+                branch: "main".into(),
+                head_sha: Some("abc".into()),
+                observed_at: now,
+            }),
+            config: None,
+            last_message_preview: Some("hi".into()),
+            last_message_at: Some(now),
+            created_at: now,
+            harness_session_id: Some("hs-1".into()),
+            harness_session_cwd: Some("/home/user/repo".into()),
+            harness_session_harness: Some("codex".into()),
+            space_id: Some("sp-1".into()),
+            last_seen_at: Some(now),
+            room_gen: Some(3),
+            parent_chat_id: None,
+            child_kind: Some(crate::ChildKind::Subagent),
+            sleep: Some(crate::ChatSleep {
+                until: now,
+                at: now,
+                woke_at: Some(now),
+            }),
+        };
+        let legacy_chat: LegacyChat =
+            serde_json::from_value(serde_json::to_value(&current_chat).unwrap()).unwrap();
+        assert_eq!(legacy_chat.id, "c1");
+        assert_eq!(legacy_chat.device_id, "org-cloud-1");
+
+        let current_session = crate::Session {
+            last_turn_outcome: Some(crate::NativeTurnOutcome {
+                status: crate::DoneStatus::Completed,
+                finished_at: now,
+                resumes: true,
+            }),
+            terminal_activity: None,
+            last_completed_turn: Some("t1".into()),
+            chat_id: "c1".into(),
+            device_id: "org-cloud-1".into(),
+            status: crate::SessionStatus::Working,
+            started_at: Some(now),
+            updated_at: now,
+            running_subagents: 2,
+            background_tasks: vec![crate::BackgroundTask {
+                id: "bg1".into(),
+                command: "cargo test".into(),
+                description: Some("tests".into()),
+                started_at: now,
+            }],
+            waiting: None,
+            blocked_on_wait: true,
+        };
+        let legacy_session: LegacySession =
+            serde_json::from_value(serde_json::to_value(&current_session).unwrap()).unwrap();
+        assert_eq!(legacy_session.chat_id, "c1");
+        assert_eq!(legacy_session.status, crate::SessionStatus::Working);
+
+        let current_cloud = crate::CloudStatus {
+            state: crate::CloudState::Ready,
+            device_id: Some("org-cloud-1".into()),
+            available: true,
+            scope: Some(crate::CloudScope::Org),
+            org_cloud_enabled: Some(true),
+            is_admin: Some(true),
+            member_monthly_credits: Some(25.0),
+            member_monthly_cap: Some(100.0),
+            ..Default::default()
+        };
+        let legacy_cloud: LegacyCloudStatus =
+            serde_json::from_value(serde_json::to_value(&current_cloud).unwrap()).unwrap();
+        assert!(legacy_cloud.available);
+        assert_eq!(legacy_cloud.state, crate::CloudState::Ready);
+
+        let current_engine = crate::EngineInfo {
+            device_id: "dev-1".into(),
+            workspace_scope: crate::WorkspaceScope::Synced,
+            cursor_sdk_version: Some("1.0".into()),
+            capabilities: crate::capabilities::current(),
+            build: Some("build-123".into()),
+        };
+        let legacy_engine: LegacyEngineInfo =
+            serde_json::from_value(serde_json::to_value(&current_engine).unwrap()).unwrap();
+        assert_eq!(legacy_engine.device_id, "dev-1");
+
+        let current_share = crate::ShareSummary {
+            chat_id: "c-share".into(),
+            root_chat_id: "c-root".into(),
+            org_id: "org-1".into(),
+            owner_user_id: "u-owner".into(),
+            host_device_id: "org-cloud-1".into(),
+            host_kind: crate::SessionHostKind::OrgCloud,
+            space_id: Some("sp-1".into()),
+            repo_id: Some("r-1".into()),
+            github_repo: Some("acme/web".into()),
+            branch: Some("main".into()),
+            title: "Team Debug".into(),
+            org_role: crate::OrgShareRole::Driver,
+            local_terminal_opt_in: true,
+            local_write_opt_in: true,
+            owner_only_approvals: true,
+            frozen: false,
+            acl_version: 5,
+            updated_at: 1_700_000_000_000,
+            role: crate::ShareRole::Driver,
+            members: vec![crate::ShareMember {
+                user_id: "u2".into(),
+                role: crate::ShareRole::Viewer,
+                invited_by: "u-owner".into(),
+                created_at: 1_700_000_000_000,
+            }],
+        };
+        let legacy_share: LegacyShareSummary =
+            serde_json::from_value(serde_json::to_value(&current_share).unwrap()).unwrap();
+        assert_eq!(legacy_share.chat_id, "c-share");
+        assert_eq!(legacy_share.org_id, "org-1");
+
+        let shared_item =
+            crate::SharedChatItem::from_share(&current_share, Some("u2"), Some("Org Cloud".into()));
+        assert_eq!(shared_item.role, crate::ShareRole::Driver);
+        assert!(!shared_item.is_read_only());
+        assert_eq!(shared_item.member_count, 1);
+
+        let current_comment = crate::SessionComment {
+            seq: 9,
+            rev_seq: Some(11),
+            id: "cmt-9".into(),
+            chat_id: "c-share".into(),
+            author_user_id: "u2".into(),
+            body: "edited note".into(),
+            reply_to_message_id: Some("msg-1".into()),
+            mentions: vec!["u-owner".into()],
+            created_at: 1_700_000_000_100,
+            edited_at: Some(1_700_000_000_200),
+            deleted_at: None,
+        };
+        let legacy_comment: LegacySessionComment =
+            serde_json::from_value(serde_json::to_value(&current_comment).unwrap()).unwrap();
+        assert_eq!(legacy_comment.id, "cmt-9");
+        assert_eq!(legacy_comment.body, "edited note");
+
+        let current_presence = crate::PresenceMember {
+            user_id: "u2".into(),
+            device_id: "ios-2".into(),
+            state: crate::PresenceState::Commenting,
+            role: Some(crate::ShareRole::Driver),
+            updated_at: 1_700_000_000_300,
+        };
+        let legacy_presence: LegacyPresenceMember =
+            serde_json::from_value(serde_json::to_value(&current_presence).unwrap()).unwrap();
+        assert_eq!(legacy_presence.user_id, "u2");
+
+        let current_fork = crate::ForkTarget::Cloud {
+            repo_url: Some("https://github.com/acme/web".into()),
+            branch: Some("main".into()),
+            scope: crate::CloudScope::Org,
+        };
+        let legacy_fork: LegacyForkTarget =
+            serde_json::from_value(serde_json::to_value(&current_fork).unwrap()).unwrap();
+        assert_eq!(
+            legacy_fork,
+            LegacyForkTarget::Cloud {
+                repo_url: Some("https://github.com/acme/web".into()),
+                branch: Some("main".into()),
             }
         );
     }

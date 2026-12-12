@@ -338,6 +338,7 @@ pub mod methods {
     pub const EDIT_CHAT_COMMENT: &str = "EditChatComment";
     pub const DELETE_CHAT_COMMENT: &str = "DeleteChatComment";
     pub const FORK_CHAT: &str = "ForkChat";
+    pub const GET_ORG_POLICIES: &str = "GetOrgPolicies";
 }
 
 pub fn local_only(method: &str) -> bool {
@@ -400,6 +401,7 @@ pub fn local_only(method: &str) -> bool {
             | methods::ORG_CATALOG_UPDATE
             | methods::ORG_CATALOG_DELETE
             | methods::ORG_CATALOG_INSTALL
+            | methods::GET_ORG_POLICIES
             | methods::UPSERT_MCP_SERVER
             | methods::SET_MCP_SERVER_ENABLED
             | methods::DELETE_MCP_SERVER
@@ -526,6 +528,11 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::UPDATE_THEME
             | methods::DELETE_THEME
             | methods::USE_THEME
+            | methods::WATCH_SHARED_CHATS
+            | methods::GET_CHAT_SHARE
+            | methods::WATCH_CHAT_COMMENTS
+            | methods::WATCH_CHAT_PRESENCE
+            | methods::GET_ORG_POLICIES
     )
 }
 
@@ -1184,10 +1191,13 @@ mod tests {
             methods::ORG_CATALOG_UPDATE,
             methods::ORG_CATALOG_DELETE,
             methods::ORG_CATALOG_INSTALL,
+            methods::GET_ORG_POLICIES,
         ] {
             assert!(local_only(method), "{method}");
             assert!(peer_refused(method, &serde_json::json!({})), "{method}");
-            assert!(!agent_allowed(method), "{method}");
+            if method != methods::GET_ORG_POLICIES {
+                assert!(!agent_allowed(method), "{method}");
+            }
         }
         assert!(peer_refused(
             methods::BILLING_STATUS,
@@ -1197,6 +1207,72 @@ mod tests {
             methods::BILLING_STATUS,
             &serde_json::json!({"scope": "personal"})
         ));
+    }
+
+    #[tokio::test]
+    async fn multiplayer_agent_allowlist_permits_read_only_inspection_and_refuses_mutations() {
+        let allowed_read_only = [
+            methods::WATCH_SHARED_CHATS,
+            methods::GET_CHAT_SHARE,
+            methods::WATCH_CHAT_COMMENTS,
+            methods::WATCH_CHAT_PRESENCE,
+            methods::GET_ORG_POLICIES,
+        ];
+        for method in allowed_read_only {
+            assert!(agent_allowed(method), "{method} must be allowed for agents");
+        }
+        assert!(local_only(methods::GET_ORG_POLICIES));
+        assert!(peer_refused(methods::GET_ORG_POLICIES, &serde_json::Value::Null));
+
+        let forbidden_mutations_and_org = [
+            methods::POST_CHAT_COMMENT,
+            methods::EDIT_CHAT_COMMENT,
+            methods::DELETE_CHAT_COMMENT,
+            methods::UPDATE_CHAT_SHARE,
+            methods::DELETE_CHAT_SHARE,
+            methods::ADD_CHAT_SHARE_MEMBER,
+            methods::REMOVE_CHAT_SHARE_MEMBER,
+            methods::SET_CHAT_PRESENCE,
+            methods::FORK_CHAT,
+            methods::ORG_CLOUD_MEMBER_USAGE,
+            methods::ORG_CLOUD_SET_MEMBER_CAP,
+            methods::ORG_VAULT_ENROLL_DEVICE,
+            methods::ORG_SIGNING_KEYS_LIST,
+            methods::ORG_SIGNING_KEY_ADD,
+            methods::ORG_SIGNING_KEY_REVOKE,
+            methods::ORG_CATALOG_LIST,
+            methods::ORG_CATALOG_PUBLISH,
+            methods::ORG_CATALOG_UPDATE,
+            methods::ORG_CATALOG_DELETE,
+            methods::ORG_CATALOG_INSTALL,
+            methods::CREATE_ORG,
+            methods::SELECT_ORG,
+            methods::DELETE_ORG,
+            methods::LIST_ORGS,
+        ];
+        for method in forbidden_mutations_and_org {
+            assert!(!agent_allowed(method), "{method} must NEVER be allowed for agents");
+        }
+
+        let tokens = ipc_auth::IpcTokens::generate().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_ws_listener_scoped(listener, Arc::new(WhoAsked), tokens.clone()));
+        let url = format!("ws://127.0.0.1:{port}");
+        let agent = connect_ws(&url, Some(&tokens.agent)).await.unwrap();
+
+        for method in allowed_read_only {
+            let asked = agent.call(method, serde_json::json!({})).await.unwrap();
+            assert!(asked.as_str().unwrap().starts_with("Agent"), "{method}: {asked}");
+        }
+        for method in forbidden_mutations_and_org {
+            match agent.call(method, serde_json::json!({})).await {
+                Err(RpcError::Failed(message)) => {
+                    assert!(message.contains("isn't open to agents"), "{method}: {message}");
+                }
+                other => panic!("agent reached forbidden method {method}: {other:?}"),
+            }
+        }
     }
 
     #[test]
