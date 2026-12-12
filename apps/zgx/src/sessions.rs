@@ -531,11 +531,25 @@ fn top_row(
     let created = c["createdAt"].as_str().and_then(unix_seconds).unwrap_or(0);
     let updated = c["lastMessageAt"].as_str().and_then(unix_seconds).unwrap_or(created);
     let opt = |v: Option<&str>| v.filter(|s| !s.is_empty()).map_or(Value::Nil, Value::from);
+    let device_id = c["deviceId"].as_str().unwrap_or_default();
+    let is_org_cloud = zeron_proto::is_org_cloud_device(device_id);
+    let is_cloud = is_org_cloud
+        || zeron_proto::is_cloud_device(device_id, "")
+        || c["cloud"].as_bool() == Some(true);
+    let host_kind = if is_org_cloud {
+        "org_cloud"
+    } else if is_cloud {
+        "personal_cloud"
+    } else {
+        "local"
+    };
     let value = Value::record([
         ("id", Value::from(id)),
         ("title", Value::from(chat_title(c["title"].as_str()))),
         ("project", opt(project)),
-        ("device", Value::from(c["deviceId"].as_str().unwrap_or_default())),
+        ("device", Value::from(device_id)),
+        ("cloud", Value::Bool(is_cloud)),
+        ("host_kind", Value::from(host_kind)),
         ("branch", opt(c["branch"].as_str())),
         ("cwd", opt(c["cwd"].as_str())),
         ("source_branch", opt(c["sourceContext"]["branch"].as_str())),
@@ -2315,6 +2329,34 @@ mod tests {
         assert!(super::plain_id("3f2a9c1e-0b4d-4e7a-9c3b-1d2e3f4a5b6c"));
         assert!(!super::plain_id("short"));
         assert!(!super::plain_id("../../etc/passwd-xxxxxxxx"));
+    }
+
+    #[test]
+    fn top_row_exposes_cloud_and_host_kind() {
+        let s = Sessions::default();
+        s.set_chats(json!([
+            { "id": "c_local", "title": "Local", "deviceId": "laptop-1" },
+            { "id": "c_personal", "title": "Personal", "deviceId": "cloud-1" },
+            { "id": "c_org", "title": "Org", "deviceId": "org-cloud-1" },
+            { "id": "c_flag", "title": "Flag", "deviceId": "custom-host", "cloud": true },
+        ]));
+        let v = s.value();
+
+        let local = chat(&v, "c_local");
+        assert_eq!(local.field("cloud"), Some(&zgx_script::Value::Bool(false)));
+        assert_eq!(local.field("host_kind").map(crate::auth::text).as_deref(), Some("local"));
+
+        let personal = chat(&v, "c_personal");
+        assert_eq!(personal.field("cloud"), Some(&zgx_script::Value::Bool(true)));
+        assert_eq!(personal.field("host_kind").map(crate::auth::text).as_deref(), Some("personal_cloud"));
+
+        let org = chat(&v, "c_org");
+        assert_eq!(org.field("cloud"), Some(&zgx_script::Value::Bool(true)));
+        assert_eq!(org.field("host_kind").map(crate::auth::text).as_deref(), Some("org_cloud"));
+
+        let flagged = chat(&v, "c_flag");
+        assert_eq!(flagged.field("cloud"), Some(&zgx_script::Value::Bool(true)));
+        assert_eq!(flagged.field("host_kind").map(crate::auth::text).as_deref(), Some("personal_cloud"));
     }
 }
 

@@ -1365,6 +1365,7 @@ impl DemoHost {
             org_cloud_enabled: true,
             org_cloud_member_monthly_credit_cap: Some(500),
         };
+        mp.org_features = zeron_proto::OrgFeatures::default();
         mp.shared_feed_state = SubscriptionState::Ready;
         mp.shared_feed_error = None;
         let ws = client.workspace.snapshot();

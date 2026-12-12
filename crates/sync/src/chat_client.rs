@@ -59,6 +59,10 @@ pub enum ChatEvent {
         head_seq: u64,
         comments: Vec<zeron_proto::SessionComment>,
     },
+    CommentsCached {
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+    },
     DriverCommand(zeron_proto::CommandAuthor),
 }
 
@@ -313,6 +317,8 @@ struct Shared {
     last_error: Option<String>,
     comments: HashMap<String, zeron_proto::SessionComment>,
     comments_head_seq: u64,
+    comments_reconciled_seq: u64,
+    comments_reconciled: bool,
     command_authors: HashMap<String, zeron_proto::CommandAuthor>,
 }
 
@@ -1253,30 +1259,73 @@ impl ChatClient {
         (shared.comments_head_seq, comments)
     }
 
+    pub fn comments_reconciled_seq(&self) -> u64 {
+        lock(&self.shared).comments_reconciled_seq
+    }
+
+    pub fn comments_reconciled(&self) -> bool {
+        lock(&self.shared).comments_reconciled
+    }
+
     pub fn merge_comments(&self, head_seq: u64, comments: Vec<zeron_proto::SessionComment>) {
-        if comments.is_empty() && head_seq == 0 {
+        self.merge_comments_inner(head_seq, comments, false);
+    }
+
+    pub fn merge_reconciled_comments(
+        &self,
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+    ) {
+        self.merge_comments_inner(head_seq, comments, true);
+    }
+
+    fn merge_comments_inner(
+        &self,
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+        reconciled: bool,
+    ) {
+        if comments.is_empty() && head_seq == 0 && !reconciled {
             return;
         }
-        let mut changed = false;
+        let mut accepted = Vec::new();
         let mut shared = lock(&self.shared);
         if head_seq > shared.comments_head_seq {
             shared.comments_head_seq = head_seq;
         }
-        for comment in &comments {
-            shared.comments_head_seq = shared.comments_head_seq.max(comment.watermark());
-            let same = shared.comments.get(&comment.id) == Some(comment);
-            if !same {
-                shared.comments.insert(comment.id.clone(), comment.clone());
-                changed = true;
+        if reconciled {
+            shared.comments_reconciled = true;
+            shared.comments_reconciled_seq = shared.comments_reconciled_seq.max(head_seq);
+        }
+        for comment in comments {
+            let watermark = comment.watermark();
+            shared.comments_head_seq = shared.comments_head_seq.max(watermark);
+            if reconciled {
+                shared.comments_reconciled_seq = shared.comments_reconciled_seq.max(watermark);
+            }
+            if let Some(merged) = zeron_proto::merge_session_comment(
+                shared.comments.get(&comment.id),
+                comment,
+            ) {
+                shared.comments.insert(merged.id.clone(), merged.clone());
+                accepted.push(merged);
             }
         }
         let merged_head = shared.comments_head_seq;
         drop(shared);
-        if changed {
-            let _ = self.events.send(ChatEvent::CommentsSync {
-                head_seq: merged_head,
-                comments,
-            });
+        if !accepted.is_empty() {
+            let ev = if reconciled {
+                ChatEvent::CommentsSync {
+                    head_seq: merged_head,
+                    comments: accepted,
+                }
+            } else {
+                ChatEvent::CommentsCached {
+                    head_seq: merged_head,
+                    comments: accepted,
+                }
+            };
+            let _ = self.events.send(ev);
         }
     }
 
@@ -2055,8 +2104,14 @@ impl Actor {
         let mut gap_repairs = 0u32;
         let mut refresh_in_flight: Option<(u64, tokio::time::Instant)> = None;
         let mut refresh_gap_deadline = None;
+        const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
         let mut park_wait = lock(&self.shared).park_wait.unwrap_or(RELAY_PARK_RECHECK);
         let mut park_recheck = tokio::time::Instant::now();
+        let mut presence_refresh = tokio::time::interval_at(
+            tokio::time::Instant::now() + PRESENCE_REFRESH_INTERVAL,
+            PRESENCE_REFRESH_INTERVAL,
+        );
+        presence_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         if !self.maybe_repair_gap(&mut pipe, &mut gap_repairs).await {
             return pipe.take_session_end();
         }
@@ -2188,10 +2243,35 @@ impl Actor {
                 }
                 beat = self.presence_rx.recv() => {
                     if let Some((header, payload)) = beat {
+                        if header.state.as_deref().is_some_and(|s| s != "left") {
+                            presence_refresh.reset();
+                        }
                         let frame = wire::encode(
                             frame_type::PRESENCE,
                             &header,
                             &payload,
+                        );
+                        if pipe.tx.send(frame).await.is_err() {
+                            return pipe.take_session_end();
+                        }
+                    }
+                }
+                _ = presence_refresh.tick(), if lock(&self.shared).desired_presence.is_some_and(|s| s != zeron_proto::PresenceState::Left) => {
+                    let desired = lock(&self.shared)
+                        .desired_presence
+                        .filter(|s| *s != zeron_proto::PresenceState::Left);
+                    if let Some(desired) = desired {
+                        let at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let frame = wire::encode(
+                            frame_type::PRESENCE,
+                            &wire::PresenceOutHeader {
+                                at,
+                                state: Some(desired.as_str().to_string()),
+                            },
+                            &[],
                         );
                         if pipe.tx.send(frame).await.is_err() {
                             return pipe.take_session_end();
@@ -2829,34 +2909,55 @@ impl Actor {
             }
             frame_type::COMMENT_EVENT => {
                 if let Some(ev) = wire::parse_comment_event(&frame) {
-                    let mut shared = lock(&self.shared);
-                    shared.comments_head_seq =
-                        shared.comments_head_seq.max(ev.comment.watermark());
-                    shared
-                        .comments
-                        .insert(ev.comment.id.clone(), ev.comment.clone());
-                    drop(shared);
-                    let _ = self.events.send(ChatEvent::CommentEvent {
-                        op: ev.op,
-                        comment: ev.comment,
-                    });
+                    let merged = {
+                        let mut shared = lock(&self.shared);
+                        shared.comments_head_seq =
+                            shared.comments_head_seq.max(ev.comment.watermark());
+                        let merged = zeron_proto::merge_session_comment(
+                            shared.comments.get(&ev.comment.id),
+                            ev.comment,
+                        );
+                        if let Some(ref comment) = merged {
+                            shared.comments.insert(comment.id.clone(), comment.clone());
+                        }
+                        merged
+                    };
+                    if let Some(comment) = merged {
+                        let _ = self.events.send(ChatEvent::CommentEvent {
+                            op: ev.op,
+                            comment,
+                        });
+                    }
                 }
             }
             frame_type::COMMENTS_SYNC => {
                 if let Some(sync) = wire::parse_comments_sync(&frame) {
                     let mut batch_head = sync.head_seq;
-                    let mut shared = lock(&self.shared);
-                    shared.comments_head_seq = shared.comments_head_seq.max(sync.head_seq);
-                    for comment in &sync.comments {
-                        let watermark = comment.watermark();
-                        batch_head = batch_head.max(watermark);
-                        shared.comments_head_seq = shared.comments_head_seq.max(watermark);
-                        shared.comments.insert(comment.id.clone(), comment.clone());
+                    let mut accepted = Vec::new();
+                    {
+                        let mut shared = lock(&self.shared);
+                        shared.comments_reconciled = true;
+                        shared.comments_head_seq = shared.comments_head_seq.max(sync.head_seq);
+                        shared.comments_reconciled_seq =
+                            shared.comments_reconciled_seq.max(sync.head_seq);
+                        for comment in sync.comments {
+                            let watermark = comment.watermark();
+                            batch_head = batch_head.max(watermark);
+                            shared.comments_head_seq = shared.comments_head_seq.max(watermark);
+                            shared.comments_reconciled_seq =
+                                shared.comments_reconciled_seq.max(watermark);
+                            if let Some(merged) = zeron_proto::merge_session_comment(
+                                shared.comments.get(&comment.id),
+                                comment,
+                            ) {
+                                shared.comments.insert(merged.id.clone(), merged.clone());
+                                accepted.push(merged);
+                            }
+                        }
                     }
-                    drop(shared);
                     let _ = self.events.send(ChatEvent::CommentsSync {
                         head_seq: batch_head,
-                        comments: sync.comments,
+                        comments: accepted,
                     });
                 }
             }

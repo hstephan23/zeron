@@ -42,6 +42,7 @@ import uniffi.zeron_core.DemoOptions
 import uniffi.zeron_core.ForkChatResult
 import uniffi.zeron_core.ForkTarget
 import uniffi.zeron_core.NewSession
+import uniffi.zeron_core.OrgFeatures
 import uniffi.zeron_core.OrgPolicies
 import uniffi.zeron_core.PresenceState
 import uniffi.zeron_core.SandboxLevel
@@ -114,6 +115,9 @@ class AppModel(private val app: Application) {
 
     private val _orgPolicies = MutableStateFlow(DEFAULT_ORG_POLICIES)
     val orgPolicies: StateFlow<OrgPolicies> = _orgPolicies.asStateFlow()
+
+    private val _orgFeatures = MutableStateFlow(DEFAULT_ORG_FEATURES)
+    val orgFeatures: StateFlow<OrgFeatures> = _orgFeatures.asStateFlow()
 
     private val _connectivity = MutableStateFlow<Connectivity?>(null)
     val connectivity: StateFlow<Connectivity?> = _connectivity.asStateFlow()
@@ -386,6 +390,7 @@ class AppModel(private val app: Application) {
         _sharedChats.value = emptyList()
         _sharedFeedState.value = SubscriptionState.LOADING
         _orgPolicies.value = DEFAULT_ORG_POLICIES
+        _orgFeatures.value = DEFAULT_ORG_FEATURES
         _connectivity.value = null
         if (!wasDemo) {
             credentials.clear()
@@ -434,6 +439,7 @@ class AppModel(private val app: Application) {
         _sharedChats.value = client.sharedChats()
         _sharedFeedState.value = client.sharedFeedState()
         _orgPolicies.value = client.orgPolicies()
+        _orgFeatures.value = client.orgFeatures()
         sweepFreshSideChats()
     }
 
@@ -746,6 +752,13 @@ private val DEFAULT_ORG_POLICIES = OrgPolicies(
     defaultLocalApprovalOwnerOnly = true,
     orgCloudEnabled = false,
     orgCloudMemberMonthlyCreditCap = null,
+)
+
+private val DEFAULT_ORG_FEATURES = OrgFeatures(
+    multiplayer = true,
+    driving = true,
+    orgCloud = true,
+    orgCatalog = true,
 )
 
 fun forkChatError(e: Throwable): String = when (e) {

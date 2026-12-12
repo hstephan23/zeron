@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use zeron_proto::{
-    OrgCatalogItem, OrgCatalogKind, OrgNotification, OrgPolicies, OrgSigningKey, ShareRole,
-    ShareSummary, SharesFeedSnapshot, SubscriptionState, WorkspaceScope,
+    OrgCatalogItem, OrgCatalogKind, OrgFeatures, OrgNotification, OrgPolicies, OrgSigningKey,
+    ShareRole, ShareSummary, SharesFeedSnapshot, SubscriptionState, WorkspaceScope,
 };
 use zeron_sync::{OrgClient, OrgRoomEvent, OrgTokenRefresher, SyncError, UrlProvider};
 
@@ -68,6 +68,12 @@ fn sort_catalog_items(items: &mut Vec<OrgCatalogItem>) {
     items.sort_by(|a, b| (a.kind, &a.id, &a.version).cmp(&(b.kind, &b.id, &b.version)));
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ShareVersionState {
+    max_acl_version: u64,
+    removed: bool,
+}
+
 struct OrgSyncInner {
     scope: WorkspaceScope,
     edge: Option<EdgeConfig>,
@@ -78,7 +84,9 @@ struct OrgSyncInner {
     feed_lock: Mutex<()>,
     shares_tx: watch::Sender<Vec<ShareSummary>>,
     shares_feed_tx: watch::Sender<SharesFeedSnapshot>,
+    share_versions: Mutex<HashMap<String, ShareVersionState>>,
     policies_tx: watch::Sender<OrgPolicies>,
+    features_tx: watch::Sender<OrgFeatures>,
     catalog_cache: Mutex<OrgCatalogCache>,
     signing_keys_tx: watch::Sender<(Option<String>, Vec<OrgSigningKey>)>,
     catalog_items_tx: watch::Sender<(Option<String>, Vec<OrgCatalogItem>)>,
@@ -137,6 +145,7 @@ impl OrgSync {
             error: None,
         });
         let (policies_tx, _) = watch::channel(OrgPolicies::default());
+        let (features_tx, _) = watch::channel(OrgFeatures::default());
         let (signing_keys_tx, _) = watch::channel((initial_org.clone(), Vec::new()));
         let (catalog_items_tx, _) = watch::channel((initial_org.clone(), Vec::new()));
         let (notifications, _) = broadcast::channel(64);
@@ -152,7 +161,9 @@ impl OrgSync {
                 feed_lock: Mutex::new(()),
                 shares_tx,
                 shares_feed_tx,
+                share_versions: Mutex::new(HashMap::new()),
                 policies_tx,
+                features_tx,
                 catalog_cache: Mutex::new(OrgCatalogCache {
                     org_id: initial_org,
                     ..OrgCatalogCache::default()
@@ -247,7 +258,9 @@ impl OrgSync {
             let Some(org_id) = active_org else {
                 lock(&self.inner.seen_notifications).clear();
                 self.clear_catalog_cache(None);
-                self.update_feed_with_shares(Vec::new(), SubscriptionState::Ready, None, None);
+                self.inner.policies_tx.send_replace(OrgPolicies::default());
+                self.inner.features_tx.send_replace(OrgFeatures::default());
+                self.reset_share_versions_and_feed(SubscriptionState::Ready, None, None);
                 *lock(&self.inner.client) = None;
                 let Some(rx) = auth_rx.as_mut() else {
                     return;
@@ -267,6 +280,8 @@ impl OrgSync {
             if org_changed {
                 lock(&self.inner.seen_notifications).clear();
                 self.clear_catalog_cache(Some(org_id.clone()));
+                self.inner.policies_tx.send_replace(OrgPolicies::default());
+                self.inner.features_tx.send_replace(OrgFeatures::default());
             }
             self.set_feed_state(
                 SubscriptionState::Loading,
@@ -315,6 +330,7 @@ impl OrgSync {
                         Ok(OrgRoomEvent::Hello {
                             org_id: hello_org_id,
                             policies,
+                            features,
                             shares,
                             unread_notifications,
                             signing_keys,
@@ -328,6 +344,7 @@ impl OrgSync {
                             };
                             *lock(&self.inner.org_id) = Some(resolved_org.clone());
                             self.inner.policies_tx.send_replace(policies);
+                            self.inner.features_tx.send_replace(features);
                             let _hello_gen = self.apply_hello_catalog(
                                 &resolved_org,
                                 signing_keys,
@@ -348,7 +365,8 @@ impl OrgSync {
                             self.upsert_share_cache(share);
                         }
                         Ok(OrgRoomEvent::ShareRemove { chat_id }) => {
-                            self.remove_share_cache(&chat_id);
+                            let acl_version = client.removed_share_version(&chat_id);
+                            self.remove_share_cache(&chat_id, acl_version);
                         }
                         Ok(OrgRoomEvent::Notification(notification)) => {
                             self.forward_notifications(vec![notification]);
@@ -386,6 +404,8 @@ impl OrgSync {
                                 .1
                                 .or_else(|| Some("auth rejected".into()));
                             self.clear_catalog_cache(Some(org_id.clone()));
+                            self.inner.policies_tx.send_replace(OrgPolicies::default());
+                            self.inner.features_tx.send_replace(OrgFeatures::default());
                             self.set_feed_state(
                                 SubscriptionState::Failed,
                                 Some(org_id.clone()),
@@ -420,6 +440,8 @@ impl OrgSync {
                             }
                             SubscriptionState::Failed => {
                                 self.clear_catalog_cache(Some(org_id.clone()));
+                                self.inner.policies_tx.send_replace(OrgPolicies::default());
+                                self.inner.features_tx.send_replace(OrgFeatures::default());
                                 self.set_feed_state(
                                     SubscriptionState::Failed,
                                     Some(org_id.clone()),
@@ -521,6 +543,41 @@ impl OrgSync {
 
     pub fn policies_snapshot(&self) -> OrgPolicies {
         self.inner.policies_tx.borrow().clone()
+    }
+
+    pub fn watch_features(&self) -> watch::Receiver<OrgFeatures> {
+        self.inner.features_tx.subscribe()
+    }
+
+    pub fn features(&self) -> OrgFeatures {
+        self.inner.features_tx.borrow().clone()
+    }
+
+    pub async fn fetch_policies(&self) -> Result<(OrgPolicies, OrgFeatures), EngineError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Resp {
+            #[serde(default)]
+            policies: OrgPolicies,
+            #[serde(default)]
+            features: Option<OrgFeatures>,
+        }
+        let org_id = self.require_org_id()?;
+        let path = format!("/org/{org_id}/policies");
+        let res = self.http_send(reqwest::Method::GET, &path, None).await?;
+        if !res.status().is_success() {
+            return Err(http_status_to_engine_error(res).await);
+        }
+        let resp: Resp = res.json().await.map_err(|e| {
+            EngineError::Other(format!(
+                "malformed policies response: {}",
+                describe_http_error(e)
+            ))
+        })?;
+        let features = resp.features.unwrap_or_default();
+        self.inner.policies_tx.send_replace(resp.policies.clone());
+        self.inner.features_tx.send_replace(features.clone());
+        Ok((resp.policies, features))
     }
 
     pub fn watch_signing_keys(&self) -> watch::Receiver<(Option<String>, Vec<OrgSigningKey>)> {
@@ -831,6 +888,10 @@ impl OrgSync {
     }
 
     pub fn seed_shares_for_test(&self, shares: Vec<ShareSummary>) {
+        {
+            let _guard = lock(&self.inner.feed_lock);
+            lock(&self.inner.share_versions).clear();
+        }
         self.update_feed_with_shares(
             shares,
             SubscriptionState::Ready,
@@ -844,6 +905,13 @@ impl OrgSync {
             *lock(&self.inner.org_id) = Some(org.to_owned());
         }
         self.inner.policies_tx.send_replace(policies);
+    }
+
+    pub fn seed_features_for_test(&self, org_id: Option<&str>, features: OrgFeatures) {
+        if let Some(org) = org_id.map(str::trim).filter(|o| !o.is_empty()) {
+            *lock(&self.inner.org_id) = Some(org.to_owned());
+        }
+        self.inner.features_tx.send_replace(features);
     }
 
     pub fn share_for(&self, chat_id: &str) -> Option<ShareSummary> {
@@ -957,7 +1025,7 @@ impl OrgSync {
         let resp: Resp = res.json().await.map_err(|e| {
             EngineError::Other(format!("malformed shares response: {}", describe_http_error(e)))
         })?;
-        self.replace_shares(resp.shares.clone());
+        self.replace_shares_cache(resp.shares.clone());
         Ok(self.shares_snapshot())
     }
 
@@ -970,7 +1038,7 @@ impl OrgSync {
         let path = format!("/org/{org_id}/shares/{chat_id}");
         let res = self.http_send(reqwest::Method::GET, &path, None).await?;
         if res.status() == reqwest::StatusCode::NOT_FOUND {
-            self.remove_share_cache(chat_id);
+            self.remove_share_cache(chat_id, None);
             return Ok(None);
         }
         if !res.status().is_success() {
@@ -1037,7 +1105,12 @@ impl OrgSync {
         if res.status() != reqwest::StatusCode::NOT_FOUND && !res.status().is_success() {
             return Err(http_status_to_engine_error(res).await);
         }
-        self.remove_share_cache(chat_id);
+        let acl_version = res
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("aclVersion").and_then(|ver| ver.as_u64()));
+        self.remove_share_cache(chat_id, acl_version);
         Ok(())
     }
 
@@ -1440,25 +1513,107 @@ impl OrgSync {
         }
     }
 
-    fn update_feed_with_shares(
+    fn reset_share_versions_and_feed(
         &self,
-        mut shares: Vec<ShareSummary>,
         state: SubscriptionState,
         org_id: Option<String>,
         error: Option<String>,
     ) {
+        self.set_feed_state(state, org_id, true, error);
+    }
+
+    fn merge_shares_snapshot_locked(&self, mut shares: Vec<ShareSummary>) -> Vec<ShareSummary> {
         let uid = self.current_user_id();
         for share in &mut shares {
             normalize_share(share, uid.as_deref());
         }
-        sort_shares(&mut shares);
+        let mut deduped: HashMap<String, ShareSummary> = HashMap::with_capacity(shares.len());
+        for share in shares {
+            match deduped.get(&share.chat_id) {
+                Some(existing) if existing.acl_version > share.acl_version => {}
+                _ => {
+                    deduped.insert(share.chat_id.clone(), share);
+                }
+            }
+        }
+        let existing_map: HashMap<String, ShareSummary> = self
+            .inner
+            .shares_tx
+            .borrow()
+            .iter()
+            .map(|s| (s.chat_id.clone(), s.clone()))
+            .collect();
+        let mut versions = lock(&self.inner.share_versions);
+        let mut seen_in_snapshot = HashSet::with_capacity(deduped.len());
+        let mut merged = Vec::with_capacity(deduped.len());
+        for (chat_id, share) in deduped {
+            seen_in_snapshot.insert(chat_id.clone());
+            match versions.get(&chat_id).copied() {
+                Some(seen) if seen.removed && share.acl_version <= seen.max_acl_version => {
+                    continue;
+                }
+                Some(seen) if !seen.removed && share.acl_version < seen.max_acl_version => {
+                    if let Some(existing) = existing_map
+                        .get(&chat_id)
+                        .filter(|e| e.acl_version >= share.acl_version)
+                    {
+                        merged.push(existing.clone());
+                        continue;
+                    }
+                    versions.insert(
+                        chat_id,
+                        ShareVersionState {
+                            max_acl_version: share.acl_version,
+                            removed: false,
+                        },
+                    );
+                    merged.push(share);
+                }
+                _ => {
+                    versions.insert(
+                        chat_id,
+                        ShareVersionState {
+                            max_acl_version: share.acl_version,
+                            removed: false,
+                        },
+                    );
+                    merged.push(share);
+                }
+            }
+        }
+        for (chat_id, existing) in existing_map {
+            if !seen_in_snapshot.contains(&chat_id) {
+                let max_acl_version = versions
+                    .get(&chat_id)
+                    .map_or(existing.acl_version, |v| v.max_acl_version.max(existing.acl_version));
+                versions.insert(
+                    chat_id,
+                    ShareVersionState {
+                        max_acl_version,
+                        removed: true,
+                    },
+                );
+            }
+        }
+        sort_shares(&mut merged);
+        merged
+    }
+
+    fn update_feed_with_shares(
+        &self,
+        shares: Vec<ShareSummary>,
+        state: SubscriptionState,
+        org_id: Option<String>,
+        error: Option<String>,
+    ) {
         let _guard = lock(&self.inner.feed_lock);
-        self.inner.shares_tx.send_replace(shares.clone());
+        let merged = self.merge_shares_snapshot_locked(shares);
+        self.inner.shares_tx.send_replace(merged.clone());
         self.inner.shares_feed_tx.send_if_modified(|feed| {
             let next = SharesFeedSnapshot {
                 state,
                 org_id,
-                shares,
+                shares: merged,
                 error,
             };
             if *feed == next {
@@ -1479,6 +1634,7 @@ impl OrgSync {
     ) {
         let _guard = lock(&self.inner.feed_lock);
         if clear_shares {
+            lock(&self.inner.share_versions).clear();
             self.inner.shares_tx.send_replace(Vec::new());
         }
         self.inner.shares_feed_tx.send_if_modified(|feed| {
@@ -1501,19 +1657,15 @@ impl OrgSync {
         });
     }
 
-    fn replace_shares(&self, mut shares: Vec<ShareSummary>) {
-        let uid = self.current_user_id();
-        for share in &mut shares {
-            normalize_share(share, uid.as_deref());
-        }
-        sort_shares(&mut shares);
+    fn replace_shares_cache(&self, shares: Vec<ShareSummary>) {
         let _guard = lock(&self.inner.feed_lock);
-        self.inner.shares_tx.send_replace(shares.clone());
+        let merged = self.merge_shares_snapshot_locked(shares);
+        self.inner.shares_tx.send_replace(merged.clone());
         self.inner.shares_feed_tx.send_if_modified(|feed| {
-            if feed.shares == shares {
+            if feed.shares == merged {
                 false
             } else {
-                feed.shares = shares;
+                feed.shares = merged;
                 true
             }
         });
@@ -1523,6 +1675,22 @@ impl OrgSync {
         let uid = self.current_user_id();
         normalize_share(&mut share, uid.as_deref());
         let _guard = lock(&self.inner.feed_lock);
+        {
+            let mut versions = lock(&self.inner.share_versions);
+            if let Some(&seen) = versions.get(&share.chat_id)
+                && (share.acl_version < seen.max_acl_version
+                    || (seen.removed && share.acl_version <= seen.max_acl_version))
+            {
+                return;
+            }
+            versions.insert(
+                share.chat_id.clone(),
+                ShareVersionState {
+                    max_acl_version: share.acl_version,
+                    removed: false,
+                },
+            );
+        }
         let mut updated = Vec::new();
         self.inner.shares_tx.send_modify(|shares| {
             if let Some(pos) = shares.iter().position(|s| s.chat_id == share.chat_id) {
@@ -1543,8 +1711,32 @@ impl OrgSync {
         });
     }
 
-    fn remove_share_cache(&self, chat_id: &str) {
+    fn remove_share_cache(&self, chat_id: &str, acl_version: Option<u64>) {
         let _guard = lock(&self.inner.feed_lock);
+        {
+            let mut versions = lock(&self.inner.share_versions);
+            let existing_max = versions.get(chat_id).map(|v| v.max_acl_version);
+            if let Some(version) = acl_version {
+                if existing_max.is_some_and(|max| version < max) {
+                    return;
+                }
+                versions.insert(
+                    chat_id.to_string(),
+                    ShareVersionState {
+                        max_acl_version: version,
+                        removed: true,
+                    },
+                );
+            } else {
+                versions.insert(
+                    chat_id.to_string(),
+                    ShareVersionState {
+                        max_acl_version: existing_max.unwrap_or(0),
+                        removed: true,
+                    },
+                );
+            }
+        }
         let mut updated = Vec::new();
         self.inner.shares_tx.send_modify(|shares| {
             shares.retain(|s| s.chat_id != chat_id);
@@ -1700,6 +1892,220 @@ mod tests {
             role,
             members: Vec::new(),
         }
+    }
+
+    #[test]
+    fn delayed_share_response_must_not_replace_a_newer_org_event() {
+        let org = OrgSync::disabled();
+        let older = test_share("c1", ShareRole::Driver, false);
+        let mut newer = older.clone();
+        newer.acl_version = 2;
+        newer.frozen = true;
+        // Live event wins the race with a response to an earlier request.
+        org.upsert_share_cache(newer);
+        org.upsert_share_cache(older);
+        let current = org.share_for("c1").unwrap();
+        assert_eq!((current.acl_version, current.frozen), (2, true));
+    }
+
+    #[test]
+    fn share_removal_tombstones_block_delayed_resurrection_and_allow_higher_version_reshare() {
+        let org = OrgSync::disabled();
+        let v1 = test_share("c1", ShareRole::Driver, false);
+        let mut v2 = v1.clone();
+        v2.acl_version = 2;
+        v2.frozen = true;
+
+        org.upsert_share_cache(v1.clone());
+        org.remove_share_cache("c1", Some(3));
+        assert!(org.share_for("c1").is_none());
+
+        // Delayed upsert or snapshot at <= 3 must not resurrect c1.
+        org.upsert_share_cache(v2.clone());
+        assert!(org.share_for("c1").is_none());
+
+        let other = test_share("c2", ShareRole::Viewer, false);
+        org.replace_shares_cache(vec![v2, other.clone()]);
+        assert!(org.share_for("c1").is_none());
+        assert_eq!(org.share_for("c2").unwrap().chat_id, "c2");
+
+        // Re-share at acl_version = 4 > 3 is accepted.
+        let mut v4 = v1.clone();
+        v4.acl_version = 4;
+        org.upsert_share_cache(v4);
+        assert_eq!(org.share_for("c1").unwrap().acl_version, 4);
+
+        // Stale removal at version 3 cannot remove v4.
+        org.remove_share_cache("c1", Some(3));
+        assert_eq!(org.share_for("c1").unwrap().acl_version, 4);
+
+        // Delayed snapshot at v1 preserves cached v4 for c1.
+        org.replace_shares_cache(vec![v1, other]);
+        assert_eq!(org.share_for("c1").unwrap().acl_version, 4);
+
+        // Epoch reset clears tombstones.
+        org.remove_share_cache("c1", Some(5));
+        assert!(org.share_for("c1").is_none());
+        org.set_feed_state(SubscriptionState::Loading, Some("org-2".into()), true, None);
+        let mut next_org_v1 = test_share("c1", ShareRole::Viewer, false);
+        next_org_v1.org_id = "org-2".into();
+        org.upsert_share_cache(next_org_v1);
+        assert_eq!(org.share_for("c1").unwrap().org_id, "org-2");
+    }
+
+    #[tokio::test]
+    async fn org_sync_caches_and_resets_org_features_from_hello_and_policies_endpoint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let policies_calls = Arc::new(AtomicUsize::new(0));
+        let policies_calls_srv = policies_calls.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let policies_calls = policies_calls_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 1024];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let hello = if head.contains("/org/org-1/ws") {
+                            serde_json::json!({
+                                "type": "hello",
+                                "orgId": "org-1",
+                                "features": {
+                                    "multiplayer": true,
+                                    "driving": false,
+                                    "orgCloud": false,
+                                    "orgCatalog": true
+                                },
+                                "shares": []
+                            })
+                        } else {
+                            // Older org room response without `features` defaults all flags to true.
+                            serde_json::json!({
+                                "type": "hello",
+                                "orgId": "org-2",
+                                "shares": []
+                            })
+                        };
+                        let _ = ws.send(WsMessage::Text(hello.to_string())).await;
+                        while ws.next().await.is_some() {}
+                        return;
+                    }
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            hyper_util_compat_io(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let policies_calls = policies_calls.clone();
+                                async move {
+                                    if req.method() == Method::GET
+                                        && req.uri().path() == "/org/org-1/policies"
+                                    {
+                                        let call = policies_calls.fetch_add(1, Ordering::SeqCst);
+                                        let payload = if call == 0 {
+                                            serde_json::json!({
+                                                "policies": { "orgCloudEnabled": true },
+                                                "features": {
+                                                    "multiplayer": true,
+                                                    "driving": true,
+                                                    "orgCloud": false,
+                                                    "orgCatalog": false
+                                                }
+                                            })
+                                        } else {
+                                            // Omitted `features` defaults all flags to true.
+                                            serde_json::json!({
+                                                "policies": { "orgCloudEnabled": false }
+                                            })
+                                        };
+                                        return Ok::<_, std::convert::Infallible>(json_resp(
+                                            StatusCode::OK,
+                                            payload,
+                                        ));
+                                    }
+                                    Ok(json_resp(
+                                        StatusCode::NOT_FOUND,
+                                        serde_json::json!({ "error": "not_found" }),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::auth::AuthConfig::new(format!("http://{addr}"), tmp.path());
+        cfg.dev_user_id = "u-admin".into();
+        cfg.pinned_org_id = Some("org-1".into());
+        let auth = crate::auth::Auth::new(cfg);
+        let edge = EdgeConfig::new(format!("http://{addr}"), Arc::new(auth.clone()))
+            .with_device("dev-1")
+            .with_org(Some("org-1".into()));
+        let org_sync = OrgSync::new(WorkspaceScope::Synced, Some(edge), "dev-1".into());
+        assert_eq!(org_sync.features(), OrgFeatures::default());
+        org_sync.attach_auth(auth);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if !org_sync.features().driving && !org_sync.features().org_cloud {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("hello populates OrgFeatures");
+
+        let (policies, features) = org_sync.fetch_policies().await.unwrap();
+        assert!(policies.org_cloud_enabled);
+        assert_eq!(
+            features,
+            OrgFeatures {
+                multiplayer: true,
+                driving: true,
+                org_cloud: false,
+                org_catalog: false,
+            }
+        );
+        assert_eq!(org_sync.features(), features);
+
+        let (policies2, features2) = org_sync.fetch_policies().await.unwrap();
+        assert!(!policies2.org_cloud_enabled);
+        assert_eq!(features2, OrgFeatures::default());
+        assert_eq!(org_sync.features(), OrgFeatures::default());
+
+        // Switching to an org whose Hello omits `features` resets/defaults cleanly to all true.
+        let mut cfg2 = crate::auth::AuthConfig::new(format!("http://{addr}"), tmp.path());
+        cfg2.dev_user_id = "u-admin".into();
+        cfg2.pinned_org_id = Some("org-2".into());
+        let auth2 = crate::auth::Auth::new(cfg2);
+        org_sync.attach_auth(auth2);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if org_sync.active_org_id().as_deref() == Some("org-2")
+                    && org_sync.shares_feed_snapshot().state == SubscriptionState::Ready
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("org-2 converged");
+        assert_eq!(org_sync.features(), OrgFeatures::default());
+
+        org_sync.shutdown();
+        server.abort();
     }
 
     #[tokio::test]

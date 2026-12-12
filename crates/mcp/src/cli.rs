@@ -1945,7 +1945,7 @@ mod tests {
 
         #[async_trait]
         impl RpcService for MultiplayerCliEngine {
-            async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
+            async fn handle(&self, method: &str, _params: Value) -> Result<RpcReply, RpcError> {
                 match method {
                     methods::LIST_PLUGIN_TOOLS => {
                         Ok(RpcReply::Value(json!({ "device": { "id": "d" }, "tools": [] })))
@@ -1974,24 +1974,6 @@ mod tests {
                             futures::stream::iter([snap]).chain(futures::stream::pending()).boxed(),
                         ))
                     }
-                    methods::WATCH_CHAT_COMMENTS => {
-                        let snap = json!({
-                            "state": "ready",
-                            "chatId": params["chatId"],
-                            "comments": [{
-                                "seq": 1,
-                                "id": "note-1",
-                                "chatId": params["chatId"],
-                                "authorUserId": "u-owner",
-                                "body": "Check CI logs",
-                                "mentions": [],
-                                "createdAt": 200
-                            }]
-                        });
-                        Ok(RpcReply::Stream(
-                            futures::stream::iter([snap]).chain(futures::stream::pending()).boxed(),
-                        ))
-                    }
                     methods::GET_ORG_POLICIES => RpcReply::value(&json!({
                         "orgId": "org-cli",
                         "state": "ready",
@@ -2002,6 +1984,12 @@ mod tests {
                             "defaultLocalApprovalOwnerOnly": true,
                             "orgCloudEnabled": true,
                             "orgCloudMemberMonthlyCreditCap": 1500
+                        },
+                        "features": {
+                            "multiplayer": true,
+                            "driving": true,
+                            "orgCloud": true,
+                            "orgCatalog": false
                         }
                     })),
                     other => Err(RpcError::UnknownMethod(other.into())),
@@ -2038,7 +2026,8 @@ mod tests {
             let mut err = Vec::new();
             exec_tool(&endpoint, &["list".into()], Some(""), &mut out, &mut err).unwrap();
             let listed = String::from_utf8(out).unwrap();
-            for tool in ["list_shared_chats", "read_team_notes", "get_org_policies"] {
+            assert!(!listed.contains("read_team_notes"), "read_team_notes must not be listed: {listed}");
+            for tool in ["list_shared_chats", "get_org_policies"] {
                 assert!(listed.contains(tool), "{tool} missing from `zeron tool list`: {listed}");
                 let mut schema_out = Vec::new();
                 exec_tool(
@@ -2067,7 +2056,7 @@ mod tests {
             assert_eq!(chats_res["structuredContent"]["chats"][0]["chatId"], "shared-1");
 
             let mut out = Vec::new();
-            exec_tool(
+            let removed_err = exec_tool(
                 &endpoint,
                 &[
                     "call".into(),
@@ -2079,11 +2068,11 @@ mod tests {
                 &mut out,
                 &mut err,
             )
-            .unwrap();
-            let notes_res: Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(notes_res["structuredContent"]["humanOnly"], true);
-            assert_eq!(notes_res["structuredContent"]["readOnly"], true);
-            assert_eq!(notes_res["structuredContent"]["notes"][0]["body"], "Check CI logs");
+            .unwrap_err();
+            assert!(
+                removed_err.to_string().contains("unknown tool"),
+                "read_team_notes call must fail: {removed_err}"
+            );
 
             let mut out = Vec::new();
             exec_tool(
@@ -2099,6 +2088,10 @@ mod tests {
             assert_eq!(
                 policies_res["structuredContent"]["policies"]["orgCloudMemberMonthlyCreditCap"],
                 1500
+            );
+            assert_eq!(
+                policies_res["structuredContent"]["features"]["orgCatalog"],
+                false
             );
         })
         .await

@@ -409,7 +409,7 @@ local function keys_section(): Node
 				title = ui.t("settings.org_catalog.keys.title") :: any,
 				description = ui.t("settings.org_catalog.keys.description") :: any,
 				ui.show(function(): boolean
-					return store.admin:get()
+					return store.admin:get() and store.features:get().orgCatalog
 				end, ds.Settings.Group {
 					ds.Settings.Row {
 						label = ui.t("settings.org_catalog.keys.add_label"),
@@ -837,7 +837,7 @@ end
 
 local function publish_section(): Node
 	return ui.show(function(): boolean
-		return store.admin:get()
+		return store.admin:get() and store.features:get().orgCatalog
 	end, search.anchor(
 		"publish",
 		ui.column {
@@ -1037,6 +1037,9 @@ function M.view(): Node
 		if org_catalog.active_org() then
 			store.load_org()
 			store.load_members()
+			if not store.policies:peek() then
+				store.load_policies()
+			end
 			org_catalog.load()
 		end
 	end)

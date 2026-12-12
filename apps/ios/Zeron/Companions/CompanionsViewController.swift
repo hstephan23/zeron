@@ -207,6 +207,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         guard section != .agents, section != .notes else { return nil }
         if isReadOnlySession || isSharedOnlySession {
             if section == .sideChats {
+                guard app.orgFeatures.driving else { return nil }
                 let button = UIButton(configuration: {
                     var c = UIButton.Configuration.glass()
                     c.image = UIImage(systemName: "arrow.triangle.branch", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold))
@@ -233,11 +234,14 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
             return c
         }())
         if section == .sideChats {
-            button.menu = UIMenu(children: [
+            var actions: [UIAction] = [
                 UIAction(title: "New Side Chat", image: UIImage(systemName: "bubble.left.and.text.bubble.right")) { [weak self] _ in self?.perform(.newSideChat) },
                 UIAction(title: "Fork Into Side Chat", image: UIImage(systemName: "arrow.triangle.branch")) { [weak self] _ in self?.perform(.fork) },
-                UIAction(title: "Fork to Workspace or Cloud…", image: UIImage(systemName: "square.on.square")) { [weak self] _ in self?.perform(.forkSession) },
-            ])
+            ]
+            if app.orgFeatures.driving {
+                actions.append(UIAction(title: "Fork to Workspace or Cloud…", image: UIImage(systemName: "square.on.square")) { [weak self] _ in self?.perform(.forkSession) })
+            }
+            button.menu = UIMenu(children: actions)
             button.showsMenuAsPrimaryAction = true
             button.accessibilityLabel = "Add side chat"
         } else {
@@ -294,9 +298,15 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         s.appendItems([.header(.sideChats)] + (sideRows.isEmpty ? [.empty(.sideChats)] : sideRows.map { .sideChat($0.id) }), toSection: .sideChats)
         if sideRows.isEmpty {
             if isReadOnlySession || isSharedOnlySession {
-                s.appendItems([.action(.forkSession)], toSection: .sideChats)
+                if app.orgFeatures.driving {
+                    s.appendItems([.action(.forkSession)], toSection: .sideChats)
+                }
             } else {
-                s.appendItems([.action(.newSideChat), .action(.fork), .action(.forkSession)], toSection: .sideChats)
+                var items: [Item] = [.action(.newSideChat), .action(.fork)]
+                if app.orgFeatures.driving {
+                    items.append(.action(.forkSession))
+                }
+                s.appendItems(items, toSection: .sideChats)
             }
         }
         s.appendSections([.terminals])

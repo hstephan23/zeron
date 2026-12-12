@@ -94,6 +94,10 @@ class MultiplayerHelpersTest {
             readOnlyBannerText(isFrozen = true, isReadOnly = true),
         )
         assertEquals(
+            "Frozen shared session — read-only.",
+            readOnlyBannerText(isFrozen = true, isReadOnly = true, canFork = false),
+        )
+        assertEquals(
             "Offline — viewing cached history",
             bannerText(null, null, isCloud = false, ConnectivityState.OFFLINE, true, null, 10_000L, readOnly = true),
         )

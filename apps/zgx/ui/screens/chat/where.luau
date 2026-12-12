@@ -7,6 +7,7 @@ local locale = require("@ds/locale")
 local route = require("@app/screens/shell/route")
 local cloud_projects = require("@app/screens/shell/cloud_projects")
 local store = require("@app/screens/chat/store")
+local settings_store = require("@app/screens/settings/store")
 
 local M = {}
 
@@ -153,7 +154,7 @@ function M.bind(c: Choices)
 		return #on_device(M.CLOUD) > 0
 	end
 	local function org_cloud_offered(): boolean
-		if not org_cloud.on() then
+		if not settings_store.features:get().orgCloud or not org_cloud.on() then
 			return false
 		end
 		return #on_device(M.ORG_CLOUD) > 0 or org_cloud.cap_exceeded()

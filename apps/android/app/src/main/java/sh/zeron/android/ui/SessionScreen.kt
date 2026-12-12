@@ -114,6 +114,7 @@ import uniffi.zeron_core.CloudScope
 import uniffi.zeron_core.ComposerState
 import uniffi.zeron_core.ConnectivityState
 import uniffi.zeron_core.ForkTarget
+import uniffi.zeron_core.OrgFeatures
 import uniffi.zeron_core.OrgPolicies
 import uniffi.zeron_core.PresenceMember
 import uniffi.zeron_core.PresenceState
@@ -184,6 +185,7 @@ fun SessionScreen(
     val workspace by model.workspace.collectAsState()
     val sharedChats by model.sharedChats.collectAsState()
     val orgPolicies by model.orgPolicies.collectAsState()
+    val orgFeatures by model.orgFeatures.collectAsState()
     val connectivity by model.connectivity.collectAsState()
     val sharedChat = remember(sharedChats, chatId) { sharedChats.firstOrNull { it.chatId == chatId } }
     val currentUserId = remember(workspace, sharedChats) { model.currentUserId() }
@@ -440,7 +442,7 @@ fun SessionScreen(
                                 listOfNotNull(
                                     if (!readOnlySession) MenuAction("New side chat", ZIcons.SideChats) { newSideChat() } else null,
                                     if (!readOnlySession) MenuAction("Fork into side chat", ZIcons.Fork) { fork() } else null,
-                                    MenuAction("Fork session…", ZIcons.Fork) { showFork = true },
+                                    if (orgFeatures.driving) MenuAction("Fork session…", ZIcons.Fork) { showFork = true } else null,
                                     if (isShared || activeNotesCount > 0) MenuAction("Team Notes", ZIcons.Chat) { openTeamNotes() } else null,
                                     if (!readOnlySession) MenuAction("Terminal", ZIcons.Terminal) { openTerminal() } else null,
                                 ),
@@ -508,7 +510,11 @@ fun SessionScreen(
                 androidx.compose.animation.AnimatedVisibility(cloudOutOfCredits) {
                     CloudCreditsNotice(nudges, onAddCredits = onOpenBilling)
                 }
-                val readOnlyText = readOnlyBannerText(multiplayer.isFrozen, multiplayer.isReadOnly)
+                val readOnlyText = readOnlyBannerText(
+                    multiplayer.isFrozen,
+                    multiplayer.isReadOnly,
+                    canFork = orgFeatures.driving,
+                )
                 if (readOnlyText != null) {
                     ReadOnlySessionBanner(
                         text = readOnlyText,
@@ -516,6 +522,7 @@ fun SessionScreen(
                         notesCount = activeNotesCount,
                         onOpenNotes = ::openTeamNotes,
                         onFork = { showFork = true },
+                        canFork = orgFeatures.driving,
                     )
                 }
                 Row(Modifier.fillMaxWidth().padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -595,7 +602,7 @@ fun SessionScreen(
         )
     }
 
-    if (showFork) {
+    if (showFork && orgFeatures.driving) {
         ForkSessionSheet(
             model = model,
             chatId = chatId,
@@ -603,6 +610,7 @@ fun SessionScreen(
             sharedChat = sharedChat,
             localProjects = workspace?.projects.orEmpty().filter { !it.isCloud },
             orgPolicies = orgPolicies,
+            orgFeatures = orgFeatures,
             onDismiss = { showFork = false },
             onForked = { forkedChatId ->
                 showFork = false
@@ -830,6 +838,7 @@ private fun ReadOnlySessionBanner(
     notesCount: Int,
     onOpenNotes: () -> Unit,
     onFork: () -> Unit,
+    canFork: Boolean = true,
 ) {
     val scheme = MaterialTheme.colorScheme
     val container = if (frozen) warningColor().copy(alpha = 0.14f) else scheme.secondaryContainer
@@ -865,13 +874,15 @@ private fun ReadOnlySessionBanner(
                     Spacer(Modifier.width(6.dp))
                     Text(if (notesCount > 0) "Team Notes ($notesCount)" else "Team Notes")
                 }
-                Button(
-                    onClick = onFork,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                ) {
-                    ZIcon(ZIcons.Fork, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Fork")
+                if (canFork) {
+                    Button(
+                        onClick = onFork,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    ) {
+                        ZIcon(ZIcons.Fork, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Fork")
+                    }
                 }
             }
         }
@@ -889,6 +900,7 @@ private fun ForkSessionSheet(
     sharedChat: SharedChatItem?,
     localProjects: List<ProjectView>,
     orgPolicies: OrgPolicies,
+    orgFeatures: OrgFeatures,
     onDismiss: () -> Unit,
     onForked: (String) -> Unit,
 ) {
@@ -917,9 +929,10 @@ private fun ForkSessionSheet(
     var localBranch by remember(chatId) { mutableStateOf("") }
     var createWorktree by remember(chatId) { mutableStateOf(false) }
 
-    var cloudScope by remember(chatId, orgPolicies.orgCloudEnabled) {
+    val allowOrgCloud = orgPolicies.orgCloudEnabled && orgFeatures.orgCloud
+    var cloudScope by remember(chatId, allowOrgCloud) {
         mutableStateOf(
-            if (orgPolicies.orgCloudEnabled && sharedChat?.hostKind == SessionHostKind.ORG_CLOUD) {
+            if (allowOrgCloud && sharedChat?.hostKind == SessionHostKind.ORG_CLOUD) {
                 CloudScope.ORG
             } else {
                 CloudScope.PERSONAL
@@ -954,7 +967,7 @@ private fun ForkSessionSheet(
             ForkMode.Cloud -> ForkTarget.Cloud(
                 repoUrl = repoUrl.trim().ifEmpty { null },
                 branch = cloudBranch.trim().ifEmpty { null },
-                scope = if (cloudScope == CloudScope.ORG && orgPolicies.orgCloudEnabled) CloudScope.ORG else CloudScope.PERSONAL,
+                scope = if (cloudScope == CloudScope.ORG && allowOrgCloud) CloudScope.ORG else CloudScope.PERSONAL,
             )
         }
         forking = true
@@ -1099,7 +1112,7 @@ private fun ForkSessionSheet(
                             cloudScope == CloudScope.PERSONAL,
                             onClick = { if (!forking) cloudScope = CloudScope.PERSONAL },
                         )
-                        if (orgPolicies.orgCloudEnabled) {
+                        if (allowOrgCloud) {
                             Pill(
                                 "Org Cloud",
                                 cloudScope == CloudScope.ORG,

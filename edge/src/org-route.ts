@@ -25,6 +25,7 @@ import {
   type OrgMemberAccessResult
 } from "./org-access";
 import { orgRoomName } from "./org-policies";
+import { featureDisabledResponse, orgFeatures } from "./org-features";
 import { readCapped } from "./read-capped";
 import { runnerChatGate } from "./runner-access";
 import { stepUpHash, stepUpRequired } from "./step-up";
@@ -101,7 +102,8 @@ export const handleOrgRoute = async (
   ): Promise<Response> =>
     forward(env.ORG_ROOMS, orgRoomName(orgId), targetRequest, auth, path, search, undefined, undefined, undefined, {
       orgId,
-      isOrgAdmin
+      isOrgAdmin,
+      orgFeatures: orgFeatures(env, { userId: auth.userId, orgId })
     });
 
   if (parts.length === 3 && parts[2] === "ws") {
@@ -226,6 +228,9 @@ export const handleOrgRoute = async (
     if (parts.length === 3 && request.method === "POST") {
       const access = await verifyOrgMemberAccess(env, auth, orgId, true, false);
       if (access.denied) return access.denied;
+      if (!orgFeatures(env, { userId: auth.userId, orgId }).orgCatalog) {
+        return featureDisabledResponse("orgCatalog");
+      }
       if (!env.USER_DIRECTORY) {
         return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
       }
@@ -292,6 +297,9 @@ export const handleOrgRoute = async (
     if (parts.length === 3 && request.method === "POST") {
       const access = await verifyOrgMemberAccess(env, auth, orgId, true, false);
       if (access.denied) return access.denied;
+      if (!orgFeatures(env, { userId: auth.userId, orgId }).orgCatalog) {
+        return featureDisabledResponse("orgCatalog");
+      }
       if (!env.BLOBS) return jsonError(503, "unavailable", "Catalog storage isn't set up on this server.");
 
       const bodyBytes = await readCapped(request, MAX_CATALOG_BODY_BYTES);

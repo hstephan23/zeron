@@ -117,7 +117,10 @@ describe("OrgRoom DO and /org/:orgId routes", () => {
 
     const initial = await api("GET", `/org/${orgId}/policies`, `${memberId}@${orgId}`);
     expect(initial.status).toBe(200);
-    expect(await initial.json()).toEqual({ policies: DEFAULT_ORG_POLICIES });
+    expect(await initial.json()).toEqual({
+      policies: DEFAULT_ORG_POLICIES,
+      features: { multiplayer: true, driving: true, orgCloud: true, orgCatalog: true }
+    });
 
     // Also allow active org member to fetch policies even if bearer orgId differs.
     const crossTokenRead = await api("GET", `/org/${orgId}/policies`, `${memberId}@another_org`);
@@ -129,6 +132,7 @@ describe("OrgRoom DO and /org/:orgId routes", () => {
       type: "hello",
       orgId,
       policies: DEFAULT_ORG_POLICIES,
+      features: { multiplayer: true, driving: true, orgCloud: true, orgCatalog: true },
       revocationEpoch: 0,
       shares: [],
       unreadNotifications: []
@@ -172,7 +176,8 @@ describe("OrgRoom DO and /org/:orgId routes", () => {
 
     // Persisted across fresh GET and new WS hello.
     expect(await (await api("GET", `/org/${orgId}/policies`, `${memberId}@${orgId}`)).json()).toEqual({
-      policies: expectedPolicies
+      policies: expectedPolicies,
+      features: { multiplayer: true, driving: true, orgCloud: true, orgCatalog: true }
     });
     const secondConn = await connectOrgWs(`${adminId}@${orgId}`, orgId);
     expect(secondConn.messages![0]).toMatchObject({ type: "hello", policies: expectedPolicies });
@@ -194,6 +199,7 @@ describe("OrgRoom DO and /org/:orgId routes", () => {
       type: "hello",
       orgId,
       policies: DEFAULT_ORG_POLICIES,
+      features: { multiplayer: true, driving: true, orgCloud: true, orgCatalog: true },
       revocationEpoch: 0,
       shares: [],
       unreadNotifications: []

@@ -91,7 +91,7 @@ final class ForkSheetViewController: UIViewController, UICollectionViewDelegate 
     private func reload() {
         var s = NSDiffableDataSourceSnapshot<Section, Item>()
         var cloudItems: [Item] = []
-        if app.orgPolicies.orgCloudEnabled { cloudItems.append(.cloudOrg) }
+        if app.orgPolicies.orgCloudEnabled && app.orgFeatures.orgCloud { cloudItems.append(.cloudOrg) }
         if app.cloud.available || app.isDemo { cloudItems.append(.cloudPersonal) }
         if !cloudItems.isEmpty {
             s.appendSections([.cloud])

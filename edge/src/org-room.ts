@@ -1,5 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
-import { AUTH_ORG_ADMIN_HEADER, AUTH_ORG_HEADER, AUTH_USER_HEADER, RUNNER_DEVICE_HEADER, apnsConfig, type Env } from "./env";
+import {
+  AUTH_ORG_ADMIN_HEADER,
+  AUTH_ORG_HEADER,
+  AUTH_USER_HEADER,
+  ORG_FEATURES_HEADER,
+  RUNNER_DEVICE_HEADER,
+  apnsConfig,
+  type Env
+} from "./env";
+import {
+  featureDisabledResponse,
+  intersectOrgFeatures,
+  orgFeatures,
+  parseOrgFeaturesHeader,
+  type OrgFeatures
+} from "./org-features";
 import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { apnsSharePayload } from "./push-notify";
@@ -379,6 +394,16 @@ export class OrgRoom extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS catalog_items_active ON catalog_items (deleted_at, kind, published_at)"
     );
+    ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS share_acl_versions (
+        chat_id TEXT PRIMARY KEY,
+        max_acl_version INTEGER NOT NULL
+      )`
+    );
+    ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO share_acl_versions (chat_id, max_acl_version)
+       SELECT chat_id, acl_version FROM shares`
+    );
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -542,6 +567,32 @@ export class OrgRoom extends DurableObject<Env> {
       }
     });
     return this.readPolicies();
+  }
+
+  private effectiveFeatures(request: Request, orgId: string, userId: string): OrgFeatures {
+    const doFeatures = orgFeatures(this.env, { userId, orgId });
+    const headerFeatures = parseOrgFeaturesHeader(request.headers.get(ORG_FEATURES_HEADER));
+    return headerFeatures ? intersectOrgFeatures(doFeatures, headerFeatures) : doFeatures;
+  }
+
+  private nextAclVersionFor(chatId: string, currentRow?: ShareRow): number {
+    const tracked = this.ctx.storage.sql
+      .exec("SELECT max_acl_version FROM share_acl_versions WHERE chat_id = ?", chatId)
+      .toArray()[0] as { max_acl_version?: number } | undefined;
+    const prev = Math.max(
+      currentRow?.acl_version ?? 0,
+      typeof tracked?.max_acl_version === "number" ? tracked.max_acl_version : 0
+    );
+    return prev + 1;
+  }
+
+  private recordMaxAclVersion(chatId: string, aclVersion: number): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO share_acl_versions (chat_id, max_acl_version) VALUES (?, ?)
+       ON CONFLICT (chat_id) DO UPDATE SET max_acl_version = MAX(share_acl_versions.max_acl_version, excluded.max_acl_version)`,
+      chatId,
+      aclVersion
+    );
   }
 
   private readShareRow(chatId: string): ShareRow | undefined {
@@ -762,7 +813,13 @@ export class OrgRoom extends DurableObject<Env> {
             })
           );
         } else if (beforeRole !== null) {
-          ws.send(JSON.stringify({ type: "share_remove", chatId }));
+          ws.send(
+            JSON.stringify({
+              type: "share_remove",
+              chatId,
+              ...(afterShare ? { aclVersion: afterShare.acl_version } : {})
+            })
+          );
         }
       } catch {
       }
@@ -949,6 +1006,7 @@ export class OrgRoom extends DurableObject<Env> {
     const access = detail.access;
     if (access.frozen) return null;
     if (access.role !== "owner" && access.role !== "driver") return null;
+    if (access.role !== "owner" && !orgFeatures(this.env, { userId, orgId: access.orgId }).driving) return null;
     if (access.hostDeviceId !== deviceId) return null;
 
     const policies = this.readPolicies();
@@ -1165,6 +1223,10 @@ export class OrgRoom extends DurableObject<Env> {
       }
 
       const allAffected = new Set<string>([...modified, ...wholeOrgChats]);
+      for (const affectedChatId of modified) {
+        const updatedRow = this.readShareRow(affectedChatId);
+        if (updatedRow) this.recordMaxAclVersion(affectedChatId, updatedRow.acl_version);
+      }
       return {
         nextEpoch: epoch,
         modifiedChatIds: [...modified],
@@ -1213,10 +1275,10 @@ export class OrgRoom extends DurableObject<Env> {
           .catch((e: unknown) => console.warn("org-room: vault revokeUserDevices threw", orgId, userId, String(e)))
       );
     }
-    if (orgId && newOwner && this.env.ORG_CLOUD_ACCOUNTS) {
+    if (orgId && this.env.ORG_CLOUD_ACCOUNTS) {
       syncTasks.push(
         this.env.ORG_CLOUD_ACCOUNTS.get(this.env.ORG_CLOUD_ACCOUNTS.idFromName(orgCloudAccountName(orgId)))
-          .reassignUserSessions(userId, newOwner)
+          .reassignUserSessions(userId, newOwner ?? null)
           .then(() => undefined)
           .catch((e: unknown) => console.warn("org-room: org cloud reassign failed", orgId, userId, String(e)))
       );
@@ -1365,6 +1427,7 @@ export class OrgRoom extends DurableObject<Env> {
           type: "hello",
           orgId,
           policies: this.readPolicies(),
+          features: this.effectiveFeatures(request, orgId, userId),
           revocationEpoch: this.getRevocationEpoch(),
           shares: this.listVisibleShares(userId, isAdmin, orgId),
           unreadNotifications: this.listUnreadNotifications(userId),
@@ -1376,7 +1439,10 @@ export class OrgRoom extends DurableObject<Env> {
     }
 
     if (url.pathname === "/policies" && request.method === "GET") {
-      return json({ policies: this.readPolicies() });
+      return json({
+        policies: this.readPolicies(),
+        features: this.effectiveFeatures(request, orgId, userId)
+      });
     }
 
     if (url.pathname === "/policies" && request.method === "PATCH") {
@@ -1515,6 +1581,9 @@ export class OrgRoom extends DurableObject<Env> {
       if (request.method === "POST") {
         const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
         if (denied) return denied;
+        if (!this.effectiveFeatures(request, orgId, userId).orgCatalog) {
+          return featureDisabledResponse("orgCatalog");
+        }
         return this.handleAddSigningKey(request, userId);
       }
     }
@@ -1550,6 +1619,9 @@ export class OrgRoom extends DurableObject<Env> {
       if (request.method === "POST") {
         const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
         if (denied) return denied;
+        if (!this.effectiveFeatures(request, orgId, userId).orgCatalog) {
+          return featureDisabledResponse("orgCatalog");
+        }
         return this.handlePublishCatalogItem(request, userId);
       }
     }
@@ -1925,7 +1997,36 @@ export class OrgRoom extends DurableObject<Env> {
     if (raw.hostKind !== undefined && !isHostKind(raw.hostKind)) {
       return json({ error: "invalid", message: "Invalid hostKind." }, 400);
     }
-    const hostKind: HostKind = (raw.hostKind as HostKind | undefined) ?? activeExisting?.host_kind ?? "local";
+    if (raw.hostDeviceId !== undefined && (typeof raw.hostDeviceId !== "string" || raw.hostDeviceId.length > 128)) {
+      return json({ error: "invalid", message: "Invalid hostDeviceId." }, 400);
+    }
+    const hostDeviceId = (raw.hostDeviceId as string | undefined) ?? activeExisting?.host_device_id ?? "";
+    const requestedHostKind = raw.hostKind as HostKind | undefined;
+    let hostKind: HostKind = requestedHostKind ?? activeExisting?.host_kind ?? "local";
+    if (
+      hostDeviceId.startsWith("org-cloud-") ||
+      Boolean(activeExisting?.host_device_id.startsWith("org-cloud-"))
+    ) {
+      hostKind = "org_cloud";
+    } else if (
+      activeExisting?.host_kind === "org_cloud" &&
+      (hostDeviceId.startsWith("cloud-") || activeExisting.host_device_id.startsWith("cloud-"))
+    ) {
+      hostKind = "org_cloud";
+    } else if (requestedHostKind === "org_cloud" && hostDeviceId.startsWith("cloud-")) {
+      hostKind = "org_cloud";
+    } else if (
+      hostDeviceId.startsWith("cloud-") ||
+      Boolean(activeExisting?.host_device_id.startsWith("cloud-"))
+    ) {
+      hostKind = "personal_cloud";
+    } else if (
+      activeExisting &&
+      (activeExisting.host_kind === "org_cloud" || activeExisting.host_kind === "personal_cloud") &&
+      requestedHostKind === "local"
+    ) {
+      hostKind = activeExisting.host_kind;
+    }
 
     if (!existing && hostKind !== "org_cloud" && this.env.CHAT_ROOMS) {
       try {
@@ -1948,11 +2049,6 @@ export class OrgRoom extends DurableObject<Env> {
       return json({ error: "invalid", message: "Invalid rootChatId." }, 400);
     }
     const rootChatId = (raw.rootChatId as string | undefined) ?? activeExisting?.root_chat_id ?? chatId;
-
-    if (raw.hostDeviceId !== undefined && (typeof raw.hostDeviceId !== "string" || raw.hostDeviceId.length > 128)) {
-      return json({ error: "invalid", message: "Invalid hostDeviceId." }, 400);
-    }
-    const hostDeviceId = (raw.hostDeviceId as string | undefined) ?? activeExisting?.host_device_id ?? "";
 
     const spaceIdParsed = parseOptionalNullableString(raw.spaceId);
     const repoIdParsed = parseOptionalNullableString(raw.repoId);
@@ -2033,6 +2129,33 @@ export class OrgRoom extends DurableObject<Env> {
       }
     }
 
+    const existingMembers = this.readShareMembers(chatId);
+    const features = this.effectiveFeatures(request, orgId, userId);
+    if (!features.multiplayer) {
+      if (!activeExisting) {
+        return featureDisabledResponse("multiplayer");
+      }
+      if (activeExisting.org_role === "none" && orgRole !== "none") {
+        return featureDisabledResponse("multiplayer");
+      }
+      if (validatedMembers !== undefined) {
+        const existingMemberIds = new Set(existingMembers.map((m) => m.userId));
+        if (validatedMembers.some((m) => !existingMemberIds.has(m.userId))) {
+          return featureDisabledResponse("multiplayer");
+        }
+      }
+    }
+    if (!features.driving) {
+      if (
+        raw.orgRole === "driver" ||
+        validatedMembers?.some((m) => m.role === "driver") ||
+        raw.localWriteOptIn === true ||
+        raw.localTerminalOptIn === true
+      ) {
+        return featureDisabledResponse("driving");
+      }
+    }
+
     if (orgRole !== "none" && !policies.allowWholeOrgShare) {
       return json(
         { error: "policy_denied", message: "Whole-organization sharing is disabled by organization policy." },
@@ -2040,7 +2163,6 @@ export class OrgRoom extends DurableObject<Env> {
       );
     }
 
-    const existingMembers = this.readShareMembers(chatId);
     const effectiveMemberRoles = validatedMembers ?? existingMembers;
     if (
       hostKind === "local" &&
@@ -2055,10 +2177,11 @@ export class OrgRoom extends DurableObject<Env> {
 
     const beforeRoles = this.snapshotSocketRoles(activeExisting, existingMembers);
     const now = Date.now();
-    const nextAclVersion = (existing?.acl_version ?? 0) + 1;
+    const nextAclVersion = this.nextAclVersionFor(chatId, existing);
 
     const createdNotifications: OrgNotification[] = [];
     this.ctx.storage.transactionSync(() => {
+      this.recordMaxAclVersion(chatId, nextAclVersion);
       this.ctx.storage.sql.exec(
         `INSERT INTO shares (
            chat_id, root_chat_id, owner_user_id, host_device_id, host_kind,
@@ -2272,9 +2395,10 @@ export class OrgRoom extends DurableObject<Env> {
     const existingMembers = this.readShareMembers(chatId);
     const beforeRoles = this.snapshotSocketRoles(share, existingMembers);
     const now = Date.now();
-    const nextAclVersion = share.acl_version + 1;
+    const nextAclVersion = this.nextAclVersionFor(chatId, share);
 
     this.ctx.storage.transactionSync(() => {
+      this.recordMaxAclVersion(chatId, nextAclVersion);
       this.ctx.storage.sql.exec(
         "UPDATE shares SET deleted_at = ?, acl_version = ?, updated_at = ? WHERE chat_id = ?",
         now,
@@ -2332,6 +2456,16 @@ export class OrgRoom extends DurableObject<Env> {
       return json({ error: "membership_revoked", message: "Cannot add revoked user." }, 403);
     }
 
+    const existingMembers = this.readShareMembers(chatId);
+    const features = this.effectiveFeatures(request, orgId, userId);
+    const alreadyMember = existingMembers.some((m) => m.userId === targetUserId);
+    if (!features.multiplayer && !alreadyMember) {
+      return featureDisabledResponse("multiplayer");
+    }
+    if (!features.driving && role === "driver") {
+      return featureDisabledResponse("driving");
+    }
+
     const policies = this.readPolicies();
     if (share.host_kind === "local" && role === "driver" && !policies.allowLocalHostDrivers) {
       return json(
@@ -2340,13 +2474,13 @@ export class OrgRoom extends DurableObject<Env> {
       );
     }
 
-    const existingMembers = this.readShareMembers(chatId);
     const beforeRoles = this.snapshotSocketRoles(share, existingMembers);
     const now = Date.now();
-    const nextAclVersion = share.acl_version + 1;
+    const nextAclVersion = this.nextAclVersionFor(chatId, share);
     let notification: OrgNotification | undefined;
 
     this.ctx.storage.transactionSync(() => {
+      this.recordMaxAclVersion(chatId, nextAclVersion);
       this.ctx.storage.sql.exec(
         `INSERT INTO share_members (chat_id, user_id, role, invited_by, created_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (chat_id, user_id) DO UPDATE SET role = excluded.role`,
@@ -2419,9 +2553,10 @@ export class OrgRoom extends DurableObject<Env> {
     const existingMembers = this.readShareMembers(chatId);
     const beforeRoles = this.snapshotSocketRoles(share, existingMembers);
     const now = Date.now();
-    const nextAclVersion = share.acl_version + 1;
+    const nextAclVersion = this.nextAclVersionFor(chatId, share);
 
     this.ctx.storage.transactionSync(() => {
+      this.recordMaxAclVersion(chatId, nextAclVersion);
       this.ctx.storage.sql.exec(
         "DELETE FROM share_members WHERE chat_id = ? AND user_id = ?",
         chatId,
@@ -2542,6 +2677,9 @@ export class OrgRoom extends DurableObject<Env> {
     }
     if (rootShare.frozen !== 0) {
       return json({ error: "frozen", message: "Share is frozen." }, 403);
+    }
+    if (!this.effectiveFeatures(request, orgId, userId).multiplayer) {
+      return featureDisabledResponse("multiplayer");
     }
 
     const childOwnShare = this.readShareRow(childChatId);

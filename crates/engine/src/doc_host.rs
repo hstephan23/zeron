@@ -811,10 +811,31 @@ impl ChatDocHandle {
             .unwrap_or((0, Vec::new()))
     }
 
+    pub fn chat2_comments_reconciled_seq(&self) -> u64 {
+        lock(&self.chat2)
+            .as_ref()
+            .map(zeron_sync::ChatClient::comments_reconciled_seq)
+            .unwrap_or(0)
+    }
+
     pub fn chat2_merge_comments(&self, head_seq: u64, comments: Vec<zeron_proto::SessionComment>) {
         if let Some(client) = lock(&self.chat2).as_ref() {
             client.merge_comments(head_seq, comments);
         }
+    }
+
+    pub fn chat2_merge_reconciled_comments(
+        &self,
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+    ) {
+        if let Some(client) = lock(&self.chat2).as_ref() {
+            client.merge_reconciled_comments(head_seq, comments);
+        }
+    }
+
+    pub fn is_chat2_caught_up(&self) -> bool {
+        lock(&self.chat2).as_ref().is_some_and(|c| c.caught_up())
     }
 
     pub fn chat2_request_comments(&self, after_seq: u64) {
@@ -2223,7 +2244,7 @@ impl DocHost {
 
     pub fn merge_comment_if_open(&self, chat_id: &str, comment: zeron_proto::SessionComment) {
         if let Some(handle) = lock(&self.inner.handles).get(chat_id).cloned() {
-            handle.chat2_merge_comments(comment.seq, vec![comment]);
+            handle.chat2_merge_comments(comment.watermark(), vec![comment]);
         }
     }
 

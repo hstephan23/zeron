@@ -362,10 +362,13 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         if isSharedOnlyRow(id) {
             return UIContextMenuConfiguration(identifier: id as NSString, previewProvider: nil) { [weak self] _ in
                 guard let self else { return nil }
-                return UIMenu(children: [
+                var actions: [UIAction] = [
                     UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right")) { _ in self.openSession(id) },
-                    UIAction(title: "Fork Session…", image: UIImage(systemName: "arrow.triangle.branch")) { _ in self.presentForkSheet(id) },
-                ])
+                ]
+                if self.app.orgFeatures.driving {
+                    actions.append(UIAction(title: "Fork Session…", image: UIImage(systemName: "arrow.triangle.branch")) { _ in self.presentForkSheet(id) })
+                }
+                return UIMenu(children: actions)
             }
         }
         let archivedRow = isArchivedRow(path)
@@ -663,7 +666,7 @@ class SessionsViewController: SessionListController {
 
     private func sharedSectionEntry() -> (id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])? {
         let items = app.sharedChats.map(AppModel.sharedVM)
-        guard !items.isEmpty || MultiplayerFormat.feedStateDescription(app.sharedFeedState) != nil else { return nil }
+        guard !items.isEmpty || (app.orgFeatures.multiplayer && MultiplayerFormat.feedStateDescription(app.sharedFeedState) != nil) else { return nil }
         return ("shared", "Shared", [], items)
     }
 

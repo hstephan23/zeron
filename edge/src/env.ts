@@ -135,6 +135,12 @@ export interface Env {
    * client hides it. Unset ⇒ nobody (everyone under AUTH_MODE=dev). A
    * secret, so it changes without a deploy. */
   CLOUD_ACCESS?: string;
+  /** Independent staged-rollout gates mirroring `CLOUD_ACCESS` plus explicit
+   * `none` / `off` / `false` / `0` killswitches. */
+  ORG_MULTIPLAYER_ACCESS?: string;
+  ORG_DRIVING_ACCESS?: string;
+  ORG_CLOUD_ACCESS?: string;
+  ORG_CATALOG_ACCESS?: string;
   /** Named provider snapshot new session sandboxes start from (engine
    * pre-installed, no identity). Unset ⇒ a blank machine + install. */
   CLOUD_TEMPLATE?: string;
@@ -249,3 +255,7 @@ export const PEER_GRANT_HEADER = "x-zeron-peer-grant";
 /** Internal Worker->DO header scoping a PreviewRoom connection to a single
  * shared session `chatId`. Always stripped on external ingress. */
 export const PREVIEW_CHAT_ID_HEADER = "x-zeron-preview-chat-id";
+
+/** Internal Worker->DO header carrying verified resolved `OrgFeatures` JSON.
+ * Always stripped on external ingress. */
+export const ORG_FEATURES_HEADER = "x-zeron-org-features";

@@ -913,6 +913,11 @@ uint64_t uniffi_zeron_mobile_fn_method_coreclient_fork_side_chat(uint64_t ptr, R
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_fork_chat(uint64_t ptr, RustBuffer source_chat_id, RustBuffer target, RustBuffer at_message_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_ORG_FEATURES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_ORG_FEATURES
+RustBuffer uniffi_zeron_mobile_fn_method_coreclient_org_features(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_ORG_POLICIES
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_ORG_POLICIES
 RustBuffer uniffi_zeron_mobile_fn_method_coreclient_org_policies(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -2850,6 +2855,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_FORK_CHAT
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_FORK_CHAT
 uint16_t uniffi_zeron_mobile_checksum_method_coreclient_fork_chat(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_ORG_FEATURES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_ORG_FEATURES
+uint16_t uniffi_zeron_mobile_checksum_method_coreclient_org_features(void
     
 );
 #endif

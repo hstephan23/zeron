@@ -1776,7 +1776,7 @@ impl Room {
                     crate::runtime::shared().spawn(client.shutdown());
                     return;
                 }
-                let after_seq = client.comments_snapshot().0;
+                let after_seq = client.comments_reconciled_seq();
                 let _ = client.request_comments(after_seq);
                 if let Some(state) = slot.desired_presence {
                     client.send_presence_state(state);
@@ -2076,7 +2076,7 @@ async fn run_room_event_loop(
                         {
                             let slot = lock(&sink.slot);
                             if let Some(client) = slot.client.as_ref() {
-                                let (after_seq, _) = client.comments_snapshot();
+                                let after_seq = client.comments_reconciled_seq();
                                 let _ = client.request_comments(after_seq);
                                 if let Some(state) = slot.desired_presence {
                                     client.send_presence_state(state);
@@ -2121,7 +2121,8 @@ async fn run_room_event_loop(
                     }
                     Ok(ChatEvent::Presence)
                     | Ok(ChatEvent::CommentEvent { .. })
-                    | Ok(ChatEvent::CommentsSync { .. }) => {
+                    | Ok(ChatEvent::CommentsSync { .. })
+                    | Ok(ChatEvent::CommentsCached { .. }) => {
                         on_multiplayer();
                     }
                     Ok(ChatEvent::StateChanged { .. }) => {
@@ -2141,7 +2142,7 @@ async fn run_room_event_loop(
                         {
                             let slot = lock(&sink.slot);
                             if let Some(client) = slot.client.as_ref() {
-                                let (after_seq, _) = client.comments_snapshot();
+                                let after_seq = client.comments_reconciled_seq();
                                 let _ = client.request_comments(after_seq);
                                 if let Some(state) = slot.desired_presence {
                                     client.send_presence_state(state);

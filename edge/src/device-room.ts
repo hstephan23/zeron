@@ -439,6 +439,10 @@ export class DeviceRoom implements DurableObject {
     if (this.purgeFlight) return purgedResponse();
     const owner = this.getOwner();
 
+    if (url.pathname === "/owner" && request.method === "GET") {
+      return json({ owner: owner ?? null });
+    }
+
     if (url.pathname === "/ws") {
       const role = url.searchParams.get("role") === "host" ? "host" : "client";
       const rawPeerGrant = request.headers.get(PEER_GRANT_HEADER);

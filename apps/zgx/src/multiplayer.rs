@@ -105,6 +105,8 @@ pub(crate) struct ChatComment {
     #[serde(default)]
     pub seq: i64,
     #[serde(default)]
+    pub rev_seq: Option<i64>,
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub chat_id: String,
@@ -124,11 +126,52 @@ pub(crate) struct ChatComment {
     pub deleted_at: Json,
 }
 
+impl ChatComment {
+    fn watermark(&self) -> i64 {
+        self.rev_seq.unwrap_or(self.seq)
+    }
+
+    fn is_deleted(&self) -> bool {
+        match &self.deleted_at {
+            Json::Null => false,
+            Json::Bool(b) => *b,
+            Json::String(s) => !s.is_empty(),
+            _ => true,
+        }
+    }
+}
+
+fn merge_chat_comment(existing: Option<&ChatComment>, incoming: ChatComment) -> Option<ChatComment> {
+    if let Some(existing) = existing {
+        let incoming_wm = incoming.watermark();
+        let existing_wm = existing.watermark();
+        if incoming_wm < existing_wm {
+            return None;
+        }
+        if incoming_wm == existing_wm {
+            if existing.is_deleted() && !incoming.is_deleted() {
+                return None;
+            }
+            if existing == &incoming {
+                return None;
+            }
+        }
+    }
+    Some(incoming)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareVersionState {
+    max_acl_version: i64,
+    removed: bool,
+}
+
 struct Multiplayer {
     installed: Cell<bool>,
     epoch: Cell<u64>,
     org_id: RefCell<Option<String>>,
     shares: RefCell<HashMap<String, ShareSummary>>,
+    share_versions: RefCell<HashMap<String, ShareVersionState>>,
     shares_order: RefCell<Vec<String>>,
     shares_state: RefCell<&'static str>,
     shares_error: RefCell<Option<String>>,
@@ -158,6 +201,7 @@ impl Default for Multiplayer {
             epoch: Cell::new(0),
             org_id: RefCell::new(None),
             shares: RefCell::new(HashMap::new()),
+            share_versions: RefCell::new(HashMap::new()),
             shares_order: RefCell::new(Vec::new()),
             shares_state: RefCell::new("idle"),
             shares_error: RefCell::new(None),
@@ -550,6 +594,7 @@ impl Multiplayer {
         self.active_retries.set(0);
         *self.org_id.borrow_mut() = org_id;
         self.shares.borrow_mut().clear();
+        self.share_versions.borrow_mut().clear();
         self.shares_order.borrow_mut().clear();
         *self.shares_error.borrow_mut() = None;
         *self.shares_state.borrow_mut() = "loading";
@@ -574,6 +619,7 @@ impl Multiplayer {
         *self.watching_chat.borrow_mut() = None;
         if *self.shares_state.borrow() != "ready" {
             self.shares.borrow_mut().clear();
+            self.share_versions.borrow_mut().clear();
             self.shares_order.borrow_mut().clear();
         }
         *self.shares_error.borrow_mut() = None;
@@ -602,6 +648,7 @@ impl Multiplayer {
         self.active_retries.set(0);
         *self.org_id.borrow_mut() = None;
         self.shares.borrow_mut().clear();
+        self.share_versions.borrow_mut().clear();
         self.shares_order.borrow_mut().clear();
         *self.shares_error.borrow_mut() = None;
         *self.shares_state.borrow_mut() = "idle";
@@ -615,6 +662,11 @@ impl Multiplayer {
         self.publish_presence();
         self.publish_comments();
         crate::chat::refresh_sessions();
+    }
+
+    #[allow(dead_code)]
+    fn reset_for_org_switch(&self, org_id: Option<String>) -> u64 {
+        self.reset_for_connection_with_org(org_id)
     }
 
     fn resolve_and_check_org(&self, active_org: Option<&str>, env_org: Option<&str>) -> Option<Option<String>> {
@@ -634,14 +686,19 @@ impl Multiplayer {
         } else if let Some(active) = active_org
             && self.org_id.borrow().as_deref() != Some(active)
         {
+            if self.org_id.borrow().is_some() {
+                self.shares.borrow_mut().clear();
+                self.share_versions.borrow_mut().clear();
+                self.shares_order.borrow_mut().clear();
+            }
             *self.org_id.borrow_mut() = Some(active.to_string());
         }
         Some(resolved)
     }
 
     fn apply_shares_list(&self, list: Vec<ShareSummary>, expected_org: Option<&str>) {
-        let mut map = HashMap::with_capacity(list.len());
-        let mut order = Vec::with_capacity(list.len());
+        let mut deduped: HashMap<String, ShareSummary> = HashMap::with_capacity(list.len());
+        let mut incoming_order = Vec::with_capacity(list.len());
         for share in list {
             if share.chat_id.is_empty() {
                 continue;
@@ -652,9 +709,81 @@ impl Multiplayer {
             {
                 continue;
             }
-            order.push(share.chat_id.clone());
-            map.insert(share.chat_id.clone(), share);
+            match deduped.get(&share.chat_id) {
+                Some(existing) if existing.acl_version > share.acl_version => {}
+                Some(_) => {
+                    deduped.insert(share.chat_id.clone(), share);
+                }
+                None => {
+                    incoming_order.push(share.chat_id.clone());
+                    deduped.insert(share.chat_id.clone(), share);
+                }
+            }
         }
+
+        let mut map = HashMap::with_capacity(deduped.len());
+        let mut order = Vec::with_capacity(deduped.len());
+        {
+            let existing_shares = self.shares.borrow();
+            let mut versions = self.share_versions.borrow_mut();
+
+            for chat_id in incoming_order {
+                let Some(share) = deduped.remove(&chat_id) else {
+                    continue;
+                };
+                match versions.get(&chat_id).copied() {
+                    Some(seen) if seen.removed && share.acl_version <= seen.max_acl_version => {
+                        continue;
+                    }
+                    Some(seen) if !seen.removed && share.acl_version < seen.max_acl_version => {
+                        if let Some(existing) = existing_shares
+                            .get(&chat_id)
+                            .filter(|e| e.acl_version >= share.acl_version)
+                        {
+                            order.push(chat_id.clone());
+                            map.insert(chat_id, existing.clone());
+                        } else {
+                            versions.insert(
+                                chat_id.clone(),
+                                ShareVersionState {
+                                    max_acl_version: share.acl_version,
+                                    removed: false,
+                                },
+                            );
+                            order.push(chat_id.clone());
+                            map.insert(chat_id, share);
+                        }
+                    }
+                    _ => {
+                        versions.insert(
+                            chat_id.clone(),
+                            ShareVersionState {
+                                max_acl_version: share.acl_version,
+                                removed: false,
+                            },
+                        );
+                        order.push(chat_id.clone());
+                        map.insert(chat_id, share);
+                    }
+                }
+            }
+
+            for (chat_id, existing) in existing_shares.iter() {
+                if !map.contains_key(chat_id) {
+                    let max_acl_version = versions
+                        .get(chat_id)
+                        .map_or(existing.acl_version, |v| v.max_acl_version.max(existing.acl_version));
+                    versions.insert(
+                        chat_id.clone(),
+                        ShareVersionState {
+                            max_acl_version,
+                            removed: true,
+                        },
+                    );
+                }
+            }
+        }
+
         *self.shares.borrow_mut() = map;
         *self.shares_order.borrow_mut() = order;
         *self.shares_error.borrow_mut() = None;
@@ -675,6 +804,22 @@ impl Multiplayer {
             return;
         }
         let id = share.chat_id.clone();
+        {
+            let mut versions = self.share_versions.borrow_mut();
+            if let Some(&seen) = versions.get(&id)
+                && (share.acl_version < seen.max_acl_version
+                    || (seen.removed && share.acl_version <= seen.max_acl_version))
+            {
+                return;
+            }
+            versions.insert(
+                id.clone(),
+                ShareVersionState {
+                    max_acl_version: share.acl_version,
+                    removed: false,
+                },
+            );
+        }
         self.shares.borrow_mut().insert(id.clone(), share);
         let mut order = self.shares_order.borrow_mut();
         if !order.iter().any(|existing| existing == &id) {
@@ -688,7 +833,37 @@ impl Multiplayer {
         crate::chat::refresh_sessions();
     }
 
-    fn remove_share(&self, chat_id: &str) {
+    fn remove_share(&self, chat_id: &str, acl_version: Option<i64>) {
+        if chat_id.is_empty() {
+            return;
+        }
+        {
+            let mut versions = self.share_versions.borrow_mut();
+            let seen_version = versions
+                .get(chat_id)
+                .map(|v| v.max_acl_version)
+                .or_else(|| self.shares.borrow().get(chat_id).map(|s| s.acl_version));
+            if let Some(version) = acl_version {
+                if seen_version.is_some_and(|seen| version < seen) {
+                    return;
+                }
+                versions.insert(
+                    chat_id.to_string(),
+                    ShareVersionState {
+                        max_acl_version: version,
+                        removed: true,
+                    },
+                );
+            } else {
+                versions.insert(
+                    chat_id.to_string(),
+                    ShareVersionState {
+                        max_acl_version: seen_version.unwrap_or(0),
+                        removed: true,
+                    },
+                );
+            }
+        }
         let removed = self.shares.borrow_mut().remove(chat_id).is_some();
         if removed {
             self.shares_order.borrow_mut().retain(|id| id != chat_id);
@@ -698,23 +873,84 @@ impl Multiplayer {
     }
 
     fn upsert_comment(&self, comment: ChatComment) {
-        if self.active_chat.borrow().as_deref() != Some(comment.chat_id.as_str()) {
+        if comment.id.is_empty() || self.active_chat.borrow().as_deref() != Some(comment.chat_id.as_str()) {
             return;
         }
         let mut comments = self.comments.borrow_mut();
-        if let Some(existing) = comments.iter_mut().find(|c| c.id == comment.id) {
-            *existing = comment;
+        let existing = comments.iter().find(|c| c.id == comment.id);
+        let Some(merged) = merge_chat_comment(existing, comment) else {
+            return;
+        };
+        if let Some(slot) = comments.iter_mut().find(|c| c.id == merged.id) {
+            *slot = merged;
         } else {
-            comments.push(comment);
-            comments.sort_by_key(|c| c.seq);
+            comments.push(merged);
         }
+        comments.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
         drop(comments);
+        self.publish_comments();
+    }
+
+    fn apply_comments_list(&self, chat_id: &str, list: Vec<ChatComment>) {
+        if self.active_chat.borrow().as_deref() != Some(chat_id) {
+            return;
+        }
+        let mut merged_map: HashMap<String, ChatComment> = {
+            let existing = self.comments.borrow();
+            let mut map = HashMap::with_capacity(existing.len().max(list.len()));
+            for comment in existing.iter() {
+                if !comment.id.is_empty() && (comment.chat_id.is_empty() || comment.chat_id == chat_id) {
+                    map.insert(comment.id.clone(), comment.clone());
+                }
+            }
+            map
+        };
+        for comment in list {
+            if comment.id.is_empty() || (!comment.chat_id.is_empty() && comment.chat_id != chat_id) {
+                continue;
+            }
+            if let Some(merged) = merge_chat_comment(merged_map.get(&comment.id), comment) {
+                merged_map.insert(merged.id.clone(), merged);
+            }
+        }
+        let mut merged: Vec<ChatComment> = merged_map.into_values().collect();
+        merged.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+        *self.comments.borrow_mut() = merged;
         *self.comments_error.borrow_mut() = None;
         *self.comments_state.borrow_mut() = "ready";
+        self.active_retries.set(0);
         self.publish_comments();
     }
 
     fn handle_shares_frame(&self, item: &Json, active_org: Option<&str>) {
+        if matches!(
+            item.get("type").and_then(Json::as_str),
+            Some("share_remove" | "share_removed")
+        ) {
+            let env_org = item
+                .get("orgId")
+                .or_else(|| item.get("org_id"))
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if self.resolve_and_check_org(active_org, env_org).is_none() {
+                return;
+            }
+            if let Some(chat_id) = item
+                .get("chatId")
+                .or_else(|| item.get("chat_id"))
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let acl_version = item
+                    .get("aclVersion")
+                    .or_else(|| item.get("acl_version"))
+                    .and_then(Json::as_i64);
+                self.remove_share(chat_id, acl_version);
+            }
+            return;
+        }
         let Some(env) = parse_envelope(item, &["shares", "items"]) else {
             return;
         };
@@ -813,18 +1049,18 @@ impl Multiplayer {
         match env.state {
             "ready" => {
                 if let Some(arr) = env.items {
-                    let mut parsed: Vec<ChatComment> = arr
+                    let parsed: Vec<ChatComment> = arr
                         .iter()
                         .filter_map(|v| serde_json::from_value::<ChatComment>(v.clone()).ok())
                         .filter(|c| !c.id.is_empty() && (c.chat_id.is_empty() || c.chat_id == chat_id))
                         .collect();
-                    parsed.sort_by_key(|c| c.seq);
-                    *self.comments.borrow_mut() = parsed;
+                    self.apply_comments_list(chat_id, parsed);
+                } else {
+                    *self.comments_error.borrow_mut() = None;
+                    *self.comments_state.borrow_mut() = "ready";
+                    self.active_retries.set(0);
+                    self.publish_comments();
                 }
-                *self.comments_error.borrow_mut() = None;
-                *self.comments_state.borrow_mut() = "ready";
-                self.active_retries.set(0);
-                self.publish_comments();
             }
             "loading" => {
                 *self.comments_error.borrow_mut() = None;
@@ -1377,8 +1613,12 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 .await;
             let current_org = engine::get().active_org();
             m.check_scope(req_epoch, &req_org, current_org.as_deref(), None)?;
-            answer.map_err(|e| map_rpc_error(&e))?;
-            m.remove_share(&chat_id);
+            let answer = answer.map_err(|e| map_rpc_error(&e))?;
+            let acl_version = answer
+                .get("aclVersion")
+                .or_else(|| answer.get("acl_version"))
+                .and_then(Json::as_i64);
+            m.remove_share(&chat_id, acl_version);
             Ok(Value::record([("ok", Value::Bool(true))]))
         }
     });
@@ -1933,6 +2173,7 @@ mod tests {
         *mp.active_chat.borrow_mut() = Some("c_1".into());
         mp.upsert_comment(ChatComment {
             seq: 2,
+            rev_seq: None,
             id: "n2".into(),
             chat_id: "c_1".into(),
             author_user_id: "user_grace".into(),
@@ -1945,6 +2186,7 @@ mod tests {
         });
         mp.upsert_comment(ChatComment {
             seq: 1,
+            rev_seq: None,
             id: "n1".into(),
             chat_id: "c_1".into(),
             author_user_id: "user_ada".into(),
@@ -1959,6 +2201,320 @@ mod tests {
         assert_eq!(comments.len(), 2);
         assert_eq!(comments[0].id, "n1");
         assert_eq!(comments[1].id, "n2");
+    }
+
+    #[test]
+    fn delayed_comment_snapshots_cannot_resurrect_deleted_or_edited_notes_or_force_ready_state() {
+        let mp = Rc::new(Multiplayer::default());
+        mp.reset_for_connection_with_org(Some("org_1".into()));
+        *mp.active_chat.borrow_mut() = Some("c_1".into());
+        *mp.comments_state.borrow_mut() = "loading";
+
+        let base = ChatComment {
+            seq: 1,
+            rev_seq: None,
+            id: "n1".into(),
+            chat_id: "c_1".into(),
+            author_user_id: "user_ada".into(),
+            body: "Initial".into(),
+            reply_to_message_id: None,
+            mentions: vec![],
+            created_at: json!(1_760_000_000),
+            edited_at: Json::Null,
+            deleted_at: Json::Null,
+        };
+        mp.upsert_comment(base.clone());
+        assert_eq!(*mp.comments_state.borrow(), "loading", "upsert_comment must preserve loading state");
+
+        *mp.comments_state.borrow_mut() = "failed";
+        *mp.comments_error.borrow_mut() = Some("upstream error".into());
+        let edited = ChatComment {
+            rev_seq: Some(3),
+            body: "Edited".into(),
+            edited_at: json!(1_760_000_010),
+            ..base.clone()
+        };
+        mp.upsert_comment(edited.clone());
+        assert_eq!(*mp.comments_state.borrow(), "failed", "upsert_comment must preserve failed state");
+        assert_eq!(mp.comments_error.borrow().as_deref(), Some("upstream error"));
+        assert_eq!(mp.comments.borrow()[0].body, "Edited");
+
+        // Delayed lower-watermark live upsert and snapshot cannot roll back edited note
+        mp.upsert_comment(base.clone());
+        assert_eq!(mp.comments.borrow()[0].body, "Edited");
+        mp.handle_comments_frame(
+            "c_1",
+            &json!({
+                "state": "ready",
+                "orgId": "org_1",
+                "chatId": "c_1",
+                "comments": [
+                    { "seq": 1, "id": "n1", "chatId": "c_1", "authorUserId": "user_ada", "body": "Initial" },
+                    { "seq": 2, "revSeq": 2, "id": "n2", "chatId": "c_1", "authorUserId": "user_grace", "body": "Second" }
+                ]
+            }),
+            Some("org_1"),
+        );
+        assert_eq!(*mp.comments_state.borrow(), "ready");
+        assert_eq!(mp.comments.borrow().len(), 2);
+        assert_eq!(mp.comments.borrow()[0].body, "Edited");
+
+        // Delete n1 at revSeq=5; delayed snapshot at revSeq=3 or equal-watermark live cannot resurrect it
+        let deleted = ChatComment {
+            rev_seq: Some(5),
+            deleted_at: json!(1_760_000_020),
+            ..edited.clone()
+        };
+        mp.upsert_comment(deleted.clone());
+        mp.apply_comments_list(
+            "c_1",
+            vec![
+                edited,
+                ChatComment {
+                    rev_seq: Some(5),
+                    deleted_at: Json::Null,
+                    ..deleted.clone()
+                },
+            ],
+        );
+        assert!(mp.comments.borrow()[0].is_deleted());
+
+        // Delayed snapshot missing a newly posted comment preserves it
+        let local_new = ChatComment {
+            seq: 3,
+            rev_seq: Some(6),
+            id: "n3".into(),
+            chat_id: "c_1".into(),
+            author_user_id: "user_ada".into(),
+            body: "Fresh note".into(),
+            reply_to_message_id: None,
+            mentions: vec![],
+            created_at: json!(1_760_000_030),
+            edited_at: Json::Null,
+            deleted_at: Json::Null,
+        };
+        mp.upsert_comment(local_new);
+        mp.apply_comments_list("c_1", vec![deleted]);
+        let comments = mp.comments.borrow();
+        let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["n1", "n2", "n3"]);
+    }
+
+    #[test]
+    fn first_share_host_kind_for_normal_desktop_chat_rows() {
+        use zgx_script::{ScriptHost, testing::TestApp};
+
+        let src = include_str!("../ui/screens/chat/share_controls.luau");
+        let start = src
+            .find("local function current_chat_meta")
+            .expect("current_chat_meta start");
+        let end = src[start..]
+            .find("\nlocal function error_message")
+            .expect("current_chat_meta end");
+        let fn_src = &src[start..start + end];
+
+        let script = format!(
+            r#"
+local sessions = {{
+    now = {{
+        peek = function()
+            return {{
+                chats = {{
+                    {{ id = "c_local", device = "laptop-1", title = "Local chat" }},
+                    {{ id = "c_personal", device = "cloud-1", title = "Personal cloud chat" }},
+                    {{ id = "c_org", device = "org-cloud-1", title = "Org cloud chat" }},
+                }},
+            }}
+        end,
+    }},
+}}
+local chat_store = {{
+    session = {{
+        peek = function() return nil end,
+    }},
+}}
+local multiplayer = {{}}
+{fn_src}
+local local_meta = current_chat_meta("c_local")
+local personal_meta = current_chat_meta("c_personal")
+local org_meta = current_chat_meta("c_org")
+ui.state("probe_out", {{
+    local_hk = local_meta and local_meta.host_kind or "",
+    personal_hk = personal_meta and personal_meta.host_kind or "",
+    org_hk = org_meta and org_meta.host_kind or "",
+}})
+return ui.text {{ "ok" }}
+"#
+        );
+
+        let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "host_kind_probe", &script));
+        assert_eq!(app.error(), None);
+        let probe = app
+            .host
+            .states()
+            .into_iter()
+            .find(|(name, _)| name == "probe_out" || name.ends_with("::probe_out"))
+            .map(|(_, val)| val)
+            .expect("probe_out state");
+        assert_eq!(probe.field("local_hk").map(text).as_deref(), Some("local"));
+        assert_eq!(probe.field("personal_hk").map(text).as_deref(), Some("personal_cloud"));
+        assert_eq!(probe.field("org_hk").map(text).as_deref(), Some("org_cloud"));
+
+        // Verify first-share params without host_kind let crates/engine infer authoritative host_kind
+        let first_share_args = Value::record([
+            ("chat_id", Value::from("c_org")),
+            ("org_role", Value::from("none")),
+            ("host_device_id", Value::from("org-cloud-1")),
+            ("title", Value::from("Org cloud chat")),
+        ]);
+        let params = build_update_share_params(&first_share_args, None).expect("first share params");
+        assert!(params.get("hostKind").is_none(), "first share must omit client-guessed hostKind");
+        assert_eq!(params["hostDeviceId"], "org-cloud-1");
+    }
+
+    #[test]
+    fn multi_pane_presence_is_isolated_per_view_instance() {
+        use zgx_script::{ScriptHost, testing::TestApp};
+
+        let src = include_str!("../ui/screens/chat/share_controls.luau");
+        let view_pos = src.find("function M.View()").expect("M.View");
+        assert!(!src[..view_pos].contains("active_presence"));
+        assert!(!src[..view_pos].contains("prev_presence_state"));
+
+        let start = src
+            .find("-- Per-view presence tracker")
+            .expect("presence_tracker start");
+        let end = src[start..]
+            .find("\n\tlocal prev_view_scope")
+            .expect("presence_tracker end");
+        let presence_src = &src[start..start + end];
+
+        let script = format!(
+            r#"
+local presence_calls = ui.state("presence_calls", {{}})
+local show_p1 = ui.state("show_p1", true)
+local show_p2 = ui.state("show_p2", true)
+local auth = {{
+    signed_in = ui.state("signed_in", true),
+}}
+local function auth_org_get() return "org_1" end
+local function auth_org_peek() return "org_1" end
+local multiplayer = {{
+    presence_state = ui.state("presence_state", "ready"),
+    share_for = function(id) return {{ chat_id = id }} end,
+    peek_share_for = function(id) return {{ chat_id = id }} end,
+    set_presence = function(chat_id, state)
+        presence_calls:push(chat_id .. ":" .. state)
+    end,
+}}
+local function make_pane(target_chat)
+    local chat_id = ui.state("chat_" .. target_chat, target_chat)
+    {presence_src}
+    return ui.text {{ target_chat }}
+end
+ui.command {{ id = "close_p1", title = "close p1", run = function() show_p1:set(false) end }}
+ui.command {{ id = "close_p2", title = "close p2", run = function() show_p2:set(false) end }}
+return ui.row {{
+    ui.show(show_p1, function() return make_pane("c1") end),
+    ui.show(show_p2, function() return make_pane("c2") end),
+}}
+"#
+        );
+
+        let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "multi_pane_presence", &script));
+        app.frames(5);
+        assert_eq!(app.error(), None);
+
+        let read_calls = |app: &TestApp| -> Vec<String> {
+            app.host
+                .states()
+                .into_iter()
+                .find(|(name, _)| name == "presence_calls" || name.ends_with("::presence_calls"))
+                .map(|(_, val)| val.list().iter().map(text).collect())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(read_calls(&app), vec!["c1:viewing", "c2:viewing"]);
+
+        assert!(app.host.run_command("close_p1"));
+        app.frames(5);
+        assert_eq!(read_calls(&app), vec!["c1:viewing", "c2:viewing", "c1:left"]);
+
+        assert!(app.host.run_command("close_p2"));
+        app.frames(5);
+        assert_eq!(
+            read_calls(&app),
+            vec!["c1:viewing", "c2:viewing", "c1:left", "c2:left"]
+        );
+    }
+
+    #[test]
+    fn delayed_share_snapshots_cannot_roll_back_freeze_or_resurrect_removed_share() {
+        let mp = Rc::new(Multiplayer::default());
+        mp.reset_for_connection_with_org(Some("org_1".into()));
+
+        let make_share = |chat_id: &str, acl_version: i64, frozen: bool| -> ShareSummary {
+            serde_json::from_value(json!({
+                "chatId": chat_id,
+                "orgId": "org_1",
+                "ownerUserId": "user_ada",
+                "hostKind": "local",
+                "orgRole": "viewer",
+                "frozen": frozen,
+                "aclVersion": acl_version,
+                "role": "owner"
+            }))
+            .unwrap()
+        };
+
+        // Newer freeze at aclVersion=4 cannot be rolled back by stale upsert or delayed snapshot at v=2
+        mp.upsert_share(make_share("c_1", 4, true));
+        mp.upsert_share(make_share("c_1", 2, false));
+        assert!(mp.shares.borrow()["c_1"].frozen);
+        assert_eq!(mp.shares.borrow()["c_1"].acl_version, 4);
+
+        mp.apply_shares_list(vec![make_share("c_1", 2, false)], Some("org_1"));
+        assert!(mp.shares.borrow()["c_1"].frozen);
+        assert_eq!(mp.shares.borrow()["c_1"].acl_version, 4);
+
+        // Stale share_remove at aclVersion=3 (< 4) is ignored
+        mp.handle_shares_frame(
+            &json!({ "type": "share_remove", "orgId": "org_1", "chatId": "c_1", "aclVersion": 3 }),
+            Some("org_1"),
+        );
+        assert!(mp.shares.borrow().contains_key("c_1"));
+
+        // Authoritative share_removed at aclVersion=5 removes and tombstones c_1
+        mp.handle_shares_frame(
+            &json!({ "type": "share_removed", "orgId": "org_1", "chatId": "c_1", "aclVersion": 5 }),
+            Some("org_1"),
+        );
+        assert!(!mp.shares.borrow().contains_key("c_1"));
+
+        // Delayed upsert and snapshot at <= 5 cannot resurrect c_1
+        mp.upsert_share(make_share("c_1", 5, false));
+        mp.upsert_share(make_share("c_1", 4, true));
+        mp.apply_shares_list(vec![make_share("c_1", 5, false)], Some("org_1"));
+        assert!(!mp.shares.borrow().contains_key("c_1"));
+
+        // Re-share at strictly higher aclVersion=6 succeeds
+        mp.upsert_share(make_share("c_1", 6, false));
+        assert_eq!(mp.shares.borrow().get("c_1").map(|s| s.acl_version), Some(6));
+
+        // Org switch clears share version tombstones cleanly
+        mp.reset_for_org_switch(Some("org_2".into()));
+        let org2_share: ShareSummary = serde_json::from_value(json!({
+            "chatId": "c_1",
+            "orgId": "org_2",
+            "ownerUserId": "user_ada",
+            "hostKind": "local",
+            "orgRole": "none",
+            "aclVersion": 1,
+            "role": "owner"
+        }))
+        .unwrap();
+        mp.upsert_share(org2_share);
+        assert_eq!(mp.shares.borrow().get("c_1").map(|s| s.acl_version), Some(1));
     }
 
     #[test]

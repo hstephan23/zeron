@@ -337,3 +337,25 @@ test("multiplayer-m5: plugins consent shows Org Verified badge while keeping arm
 	app:frames(20)
 	expect(app:state("calls")).to_contain("decide:acme-audit:true:acme-1")
 end)
+
+test("multiplayer-m5: orgCatalog rollout flag hides publish and add-key controls while keeping list, install, delete, and key revoke available", function()
+	local app = mount_signed_in()
+	app:set_state("screens/settings/store.luau::settings_org_features", {
+		multiplayer = true,
+		driving = true,
+		orgCloud = true,
+		orgCatalog = false,
+	})
+	app:command("shell.settings")
+	app:frames(25)
+	app:click(`{NAV} >> role:tab "Org Catalog"`)
+	app:frames(25)
+
+	expect(app:has("#org-catalog-keys-section")).to_be(true)
+	expect(app:has('#org-catalog-keys-section >> role:button "Add this device\'s key"')).to_be(false)
+	expect(app:has('#org-catalog-key-ed25519-old >> role:button "Revoke"')).to_be(true)
+	expect(app:has("#org-catalog-items-section")).to_be(true)
+	expect(app:has('#org-catalog-item-plugin-focus-1-0-0 >> role:button "Install"')).to_be(true)
+	expect(app:has('#org-catalog-item-plugin-focus-1-0-0 >> role:button "Delete Focus"')).to_be(true)
+	expect(app:has("#org-catalog-publish-section")).to_be(false)
+end)

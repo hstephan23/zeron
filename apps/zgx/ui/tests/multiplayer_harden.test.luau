@@ -247,3 +247,101 @@ test("multiplayer-harden: settings store guards org-scoped callbacks across org 
 	expect(app:has('#settings-page >> "org_2"')).to_be(true)
 	expect(app:tree('#settings-page >> role:switch "Allow org-wide session sharing"')).to_contain("unchecked")
 end)
+
+test("multiplayer-harden: rollout feature gates hide disabled creation/upgrade controls while preserving owner management and viewer notes", function()
+	local app = mount_signed_in(true)
+	app:command("cloud_stub.offer")
+	app:command("cloud_stub.org_enable")
+	app:frames(15)
+
+	-- 1) features.multiplayer = false hides Share Chat on unshared personal session
+	app:set_state("screens/settings/store.luau::settings_org_features", {
+		multiplayer = false,
+		driving = false,
+		orgCloud = true,
+		orgCatalog = true,
+	})
+	app:frames(10)
+	app:click('#shell-sidebar >> "Fix the build"')
+	app:frames(20)
+	expect(app:has("#titlebar >> #share-popover-trigger")).to_be(false)
+
+	-- Existing shared chat owned by Ada still lets owner view status, remove members, and Stop Sharing
+	app:set_state("screens/settings/store.luau::settings_org_features", {
+		multiplayer = true,
+		driving = true,
+		orgCloud = true,
+		orgCatalog = true,
+	})
+	app:command("multiplayer_stub.seed_owned_local_share")
+	app:frames(15)
+	app:click("#titlebar >> #share-popover-trigger")
+	app:frames(15)
+	app:click("#share-org-viewer")
+	app:click("#share-add-driver-user_grace")
+	app:frames(15)
+	expect(app:has("#share-member-user_grace")).to_be(true)
+
+	app:set_state("screens/settings/store.luau::settings_org_features", {
+		multiplayer = false,
+		driving = false,
+		orgCloud = true,
+		orgCatalog = true,
+	})
+	app:frames(15)
+	expect(app:has("#titlebar >> #share-popover-trigger")).to_be(true)
+	expect(app:has("#share-org-viewer")).to_be(false)
+	expect(app:has("#share-org-driver")).to_be(false)
+	expect(app:has("#share-candidate-user_alan")).to_be(false)
+	expect(app:has("#share-member-user_grace")).to_be(true)
+	expect(app:has("#share-remove-user_grace")).to_be(true)
+	expect(app:has("#share-stop-btn")).to_be(true)
+
+	-- 2) features.multiplayer = true, features.driving = false hides driver & fork controls, keeps viewer + downgrade + Team Notes
+	app:set_state("screens/settings/store.luau::settings_org_features", {
+		multiplayer = true,
+		driving = false,
+		orgCloud = true,
+		orgCatalog = true,
+	})
+	app:frames(15)
+	expect(app:has("#titlebar >> #share-fork-btn")).to_be(false)
+	expect(app:has("#titlebar >> #share-team-notes-btn")).to_be(true)
+	expect(app:has("#share-org-viewer")).to_be(true)
+	expect(app:has("#share-org-driver")).to_be(false)
+	expect(app:has("#share-add-viewer-user_alan")).to_be(true)
+	expect(app:has("#share-add-driver-user_alan")).to_be(false)
+	expect(app:has("#share-switch-local-write")).to_be(false)
+	expect(app:has("#share-switch-local-terminal")).to_be(false)
+	-- Downgrading existing Driver to Viewer still works, then re-promotion is hidden
+	expect(app:has("#share-member-role-user_grace")).to_be(true)
+	app:click("#share-member-role-user_grace")
+	app:frames(15)
+	expect(has_call(app, "multiplayer.add_member:a1:user_grace:viewer")).to_be(true)
+	expect(app:has("#share-member-role-user_grace")).to_be(false)
+	app:click("#titlebar >> #share-popover-trigger")
+	app:frames(10)
+
+	-- Readonly banner keeps Team Notes and hides Fork when driving = false
+	app:click("#shared-row-sh_direct_viewer")
+	app:frames(20)
+	expect(app:has("#session-readonly-banner")).to_be(true)
+	expect(app:has('#session-readonly-banner >> role:button "Team Notes"')).to_be(true)
+	expect(app:has('#session-readonly-banner >> role:button "Fork"')).to_be(false)
+
+	-- 3) features.driving = true, features.orgCloud = false hides Org Cloud option in Fork modal
+	app:set_state("screens/settings/store.luau::settings_org_features", {
+		multiplayer = true,
+		driving = true,
+		orgCloud = false,
+		orgCatalog = true,
+	})
+	app:frames(15)
+	expect(app:has('#session-readonly-banner >> role:button "Fork"')).to_be(true)
+	app:click('#session-readonly-banner >> role:button "Fork"')
+	app:frames(20)
+	app:click('#fork-target-segmented >> role:radio "Cloud"')
+	app:frames(15)
+	expect(app:has("#fork-cloud-repo-field")).to_be(true)
+	expect(app:has("#fork-cloud-scope-field")).to_be(false)
+end)

@@ -189,6 +189,7 @@ export interface CloudSessionView {
   readonly stage?: WakeStage;
   readonly createdByUserId?: string;
   readonly scope?: CloudScope;
+  readonly needsAdminTransfer?: boolean;
 }
 
 export type CloudResult<T> =
@@ -297,6 +298,17 @@ interface AccountRecord {
   lastFullReconcileAt?: number;
 }
 
+export interface PendingSessionTransfer {
+  readonly fromUserId: string;
+  readonly toUserId: string | null;
+  readonly deviceTransferred: boolean;
+  readonly d2Transferred?: boolean;
+  readonly d3Transferred?: boolean;
+  readonly chatTransferred: boolean;
+  readonly reachPushed: boolean;
+  readonly needsAdmin?: boolean;
+}
+
 export interface SessionRecord {
   chatId: string;
   spaceId: string;
@@ -305,6 +317,7 @@ export interface SessionRecord {
   deviceId: string;
   createdByUserId?: string;
   ownerUserId?: string;
+  pendingTransfer?: PendingSessionTransfer;
   enrolledUserId?: string;
   createdAt: number;
   state: CloudState;
@@ -726,7 +739,7 @@ export abstract class CloudAccountBase extends DurableObject<Env> {
     return meteringOpen(listSandboxes(sql), listUsage(sql), now) ? now + RECONCILE_EVERY_MS : undefined;
   }
 
-  private scheduleReconcile(at = Date.now() + 1_000): void {
+  protected scheduleReconcile(at = Date.now() + 1_000): void {
     this.acct.nextReconcileAt = Math.min(this.acct.nextReconcileAt ?? Infinity, at);
   }
 
@@ -1111,7 +1124,7 @@ export abstract class CloudAccountBase extends DurableObject<Env> {
     s.deleteRetryAt = Date.now() + DELETE_RETRY_MS[Math.min(attempts, DELETE_RETRY_MS.length) - 1]!;
   }
 
-  private systemCaller(): CloudCaller | undefined {
+  protected systemCaller(): CloudCaller | undefined {
     const { orgId, userId } = this.acct;
     return orgId && userId ? { orgId, userId } : undefined;
   }
@@ -1403,7 +1416,7 @@ export abstract class CloudAccountBase extends DurableObject<Env> {
     }));
   }
 
-  private async beginSleep(s: SessionRecord, reason: string, force = false): Promise<CloudResult<CloudSessionView>> {
+  protected async beginSleep(s: SessionRecord, reason: string, force = false): Promise<CloudResult<CloudSessionView>> {
     const params = this.lifecycleParams(s);
     if (!params) return this.okSession(s);
     s.state = "stopping";
@@ -2165,10 +2178,13 @@ export abstract class CloudAccountBase extends DurableObject<Env> {
       }
     }
     this.acct.nextReconcileAt = this.nextReconcile(sql, now);
+    await this.onReconcile(now);
     this.register();
     await this.saveAccount();
     return allOk;
   }
+
+  protected async onReconcile(_now: number): Promise<void> {}
 
   usage(caller: CloudCaller, from: string, to: string, now = Date.now()): CloudResult<CloudUsage> {
     if (this.acct.orgId !== undefined && !this.matches(caller)) return fail(403, "forbidden", "Not your Cloud.");

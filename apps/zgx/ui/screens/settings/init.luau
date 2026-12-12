@@ -136,6 +136,9 @@ ui.effect(function()
 			org_cloud_for:set(org_id)
 			org_cloud.load()
 			org_catalog.load()
+			if not store.policies:peek() then
+				store.load_policies(org_id)
+			end
 		end
 	elseif org_cloud_for:peek() ~= "" then
 		org_cloud_for:set("")

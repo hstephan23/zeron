@@ -67,6 +67,8 @@ struct Shared {
     nudge_status: Mutex<u16>,
     nudge_status_by_chat: Mutex<HashMap<String, u16>>,
     nudges: Mutex<Vec<(String, usize)>>,
+    nudge_paths: Mutex<Vec<String>>,
+    relay_uris: Mutex<Vec<String>>,
     host_hints: Mutex<HashMap<String, String>>,
     relay_layer: Mutex<bool>,
     http: Mutex<bool>,
@@ -80,6 +82,7 @@ struct Shared {
     store_puts: Mutex<Vec<String>>,
     stored: Mutex<HashMap<String, Vec<u8>>>,
     org_policies: Mutex<zeron_proto::OrgPolicies>,
+    org_features: Mutex<zeron_proto::OrgFeatures>,
     org_shares: Mutex<HashMap<String, zeron_proto::ShareSummary>>,
     org_forbidden: Mutex<bool>,
     org_tx: broadcast::Sender<OrgOut>,
@@ -122,6 +125,8 @@ impl MockEdge {
             nudge_status: Mutex::new(200),
             nudge_status_by_chat: Mutex::new(HashMap::new()),
             nudges: Mutex::new(Vec::new()),
+            nudge_paths: Mutex::new(Vec::new()),
+            relay_uris: Mutex::new(Vec::new()),
             host_hints: Mutex::new(HashMap::new()),
             relay_layer: Mutex::new(false),
             http: Mutex::new(false),
@@ -135,6 +140,7 @@ impl MockEdge {
             store_puts: Mutex::new(Vec::new()),
             stored: Mutex::new(HashMap::new()),
             org_policies: Mutex::new(zeron_proto::OrgPolicies::default()),
+            org_features: Mutex::new(zeron_proto::OrgFeatures::default()),
             org_shares: Mutex::new(HashMap::new()),
             org_forbidden: Mutex::new(false),
             org_tx: broadcast::channel(256).0,
@@ -217,6 +223,13 @@ impl MockEdge {
                                 .next()
                                 .is_some_and(|l| l.contains("/nudge "))
                             {
+                                let req_path = headers
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                shared.nudge_paths.lock().unwrap().push(req_path);
                                 let mut nudge_chat = None;
                                 if let Ok(body) = serde_json::from_slice::<serde_json::Value>(
                                     &request[end + 4..end + 4 + length],
@@ -283,7 +296,8 @@ impl MockEdge {
                         .collect();
                     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
                     match parts.as_slice() {
-                        ["device", device, "ws"] => {
+                        ["device", device, "ws"] | ["org", _, "device", device, "ws"] => {
+                            shared.relay_uris.lock().unwrap().push(uri.clone());
                             serve_relay(ws, device.to_string(), query, shared).await
                         }
                         ["registry", _, "ws"] => proxy(ws, &registry_url).await,
@@ -393,6 +407,78 @@ impl MockEdge {
             "type": "policy_update",
             "policies": policies,
         })));
+    }
+
+    pub fn set_org_features(&self, features: zeron_proto::OrgFeatures) {
+        *self.shared.org_features.lock().unwrap() = features;
+    }
+
+    pub fn nudge_paths(&self) -> Vec<String> {
+        self.shared.nudge_paths.lock().unwrap().clone()
+    }
+
+    pub fn relay_uris(&self) -> Vec<String> {
+        self.shared.relay_uris.lock().unwrap().clone()
+    }
+
+    pub fn send_org_share_upsert_untracked(&self, share: zeron_proto::ShareSummary) {
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "share_upsert",
+            "share": share,
+        })));
+    }
+
+    pub fn remove_org_share_versioned(&self, chat_id: &str, acl_version: u64) {
+        self.shared.org_shares.lock().unwrap().remove(chat_id);
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "share_remove",
+            "chatId": chat_id,
+            "aclVersion": acl_version,
+        })));
+    }
+
+    pub fn send_org_hello_snapshot(
+        &self,
+        org: &str,
+        epoch: u64,
+        shares: Vec<zeron_proto::ShareSummary>,
+    ) {
+        let policies = self.shared.org_policies.lock().unwrap().clone();
+        let features = self.shared.org_features.lock().unwrap().clone();
+        let _ = self.shared.org_tx.send(OrgOut::Msg(json!({
+            "type": "hello",
+            "orgId": org,
+            "policies": policies,
+            "features": features,
+            "shares": shares,
+            "revocationEpoch": epoch,
+            "unreadNotifications": [],
+            "signingKeys": [],
+            "catalogItems": [],
+        })));
+    }
+
+    pub fn inject_stale_chat_comments_sync(
+        &self,
+        chat: &str,
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+    ) {
+        let payload = serde_json::to_vec(&chat_frames::CommentsSyncPayload {
+            comments,
+            head_seq,
+        })
+        .unwrap();
+        let frame = chat_frames::encode(
+            frame_type::COMMENTS_SYNC,
+            &chat_frames::CommentsSyncHeader {
+                head_seq,
+                after_seq: None,
+                count: None,
+            },
+            &payload,
+        );
+        let _ = self.shared.chat_event_tx.send((chat.to_owned(), frame));
     }
 
     pub fn upsert_org_share(&self, share: zeron_proto::ShareSummary) {
@@ -1262,11 +1348,13 @@ async fn serve_org(ws: Ws, org: String, shared: Arc<Shared>) {
     let mut events = shared.org_tx.subscribe();
     let hello = {
         let policies = shared.org_policies.lock().unwrap().clone();
+        let features = shared.org_features.lock().unwrap().clone();
         let shares: Vec<_> = shared.org_shares.lock().unwrap().values().cloned().collect();
         json!({
             "type": "hello",
             "orgId": org,
             "policies": policies,
+            "features": features,
             "shares": shares,
             "revocationEpoch": 0,
             "unreadNotifications": [],

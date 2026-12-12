@@ -190,6 +190,7 @@ fun SessionsScreen(
     val workspace by model.workspace.collectAsState()
     val sharedChats by model.sharedChats.collectAsState()
     val sharedFeedState by model.sharedFeedState.collectAsState()
+    val orgFeatures by model.orgFeatures.collectAsState()
     val connectivity by model.connectivity.collectAsState()
     val groupByProject by model.groupByProject.collectAsState()
     val collapsedGroups by model.collapsed.collectAsState()
@@ -203,10 +204,13 @@ fun SessionsScreen(
     val ws = workspace
     val counts = remember(ws) { ws?.let { liveCounts(it) } ?: (0 to 0) }
     val currentUserId = remember(ws) { model.currentUserId() }
-    val hasSharedSection = sharedChats.isNotEmpty() ||
-        sharedFeedState == SubscriptionState.LOADING ||
-        sharedFeedState == SubscriptionState.DISCONNECTED ||
-        sharedFeedState == SubscriptionState.FAILED
+    val hasSharedSection = sharedChats.isNotEmpty() || (
+        orgFeatures.multiplayer && (
+            sharedFeedState == SubscriptionState.LOADING ||
+                sharedFeedState == SubscriptionState.DISCONNECTED ||
+                sharedFeedState == SubscriptionState.FAILED
+            )
+        )
 
     val subtitle = when {
         connectivity?.state == ConnectivityState.OFFLINE -> "Offline"

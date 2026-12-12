@@ -4998,3 +4998,253 @@ async fn connection_state_transitions_through_loading_ready_disconnected_ready_a
     client403.shutdown().await;
     srv403.await.unwrap();
 }
+
+#[tokio::test]
+async fn delayed_snapshot_must_not_restore_an_older_team_note() {
+    let (p1, mut end1) = pipe_pair();
+    let (fetch, _) = fetcher(b"");
+    let sink = Arc::new(RecordingSink::default());
+
+    let join = tokio::spawn(ChatClient::connect_with_tuned(
+        connector(vec![p1]),
+        sink,
+        fetch,
+        "dev-1",
+        0,
+        ChatTuning::default(),
+    ));
+    serve_join(
+        &mut end1,
+        serde_json::json!({
+            "headSeq": 0,
+            "seqFloor": 0,
+            "checkpointSeq": 0,
+            "checkpointSize": 0
+        }),
+        &[],
+        Vec::new(),
+        false,
+    )
+    .await;
+    let client = join.await.unwrap().unwrap();
+    let c2 = zeron_proto::SessionComment {
+        seq: 2,
+        rev_seq: None,
+        id: "c2".into(),
+        chat_id: "chat-1".into(),
+        author_user_id: "u2".into(),
+        body: "second".into(),
+        reply_to_message_id: None,
+        mentions: vec![],
+        created_at: 200,
+        edited_at: None,
+        deleted_at: None,
+    };
+
+    // A newer deletion has arrived on the socket when an older HTTP response completes.
+    let deleted = zeron_proto::SessionComment {
+        rev_seq: Some(3),
+        body: String::new(),
+        deleted_at: Some(300),
+        ..c2.clone()
+    };
+    let mut events = client.events();
+    send(
+        &end1,
+        frame_type::COMMENT_EVENT,
+        serde_json::json!({ "op": "delete", "seq": 2, "id": "c2" }),
+        &serde_json::to_vec(&serde_json::json!({ "op": "delete", "comment": deleted })).unwrap(),
+    )
+    .await;
+    while !matches!(events.recv().await.unwrap(), ChatEvent::CommentEvent { .. }) {}
+    assert_eq!(client.comments_snapshot(), (3, vec![deleted.clone()]));
+
+    // WatchChatComments feeds the original HTTP snapshot into the same cache.
+    client.merge_comments(2, vec![c2]);
+    let snapshot = client.comments_snapshot();
+    client.shutdown().await;
+    assert_eq!(snapshot, (3, vec![deleted]));
+}
+
+#[tokio::test]
+async fn delayed_comment_event_and_reconciled_cursor_preserve_monotonic_team_notes() {
+    let (p1, mut end1) = pipe_pair();
+    let (fetch, _) = fetcher(b"");
+    let sink = Arc::new(RecordingSink::default());
+
+    let join = tokio::spawn(ChatClient::connect_with_tuned(
+        connector(vec![p1]),
+        sink,
+        fetch,
+        "dev-1",
+        0,
+        ChatTuning::default(),
+    ));
+    serve_join(
+        &mut end1,
+        serde_json::json!({
+            "headSeq": 0,
+            "seqFloor": 0,
+            "checkpointSeq": 0,
+            "checkpointSize": 0
+        }),
+        &[],
+        Vec::new(),
+        false,
+    )
+    .await;
+    let client = join.await.unwrap().unwrap();
+    let mut events = client.events();
+
+    let optimistic = zeron_proto::SessionComment {
+        seq: 5,
+        rev_seq: None,
+        id: "c5".into(),
+        chat_id: "chat-1".into(),
+        author_user_id: "u1".into(),
+        body: "optimistic".into(),
+        reply_to_message_id: None,
+        mentions: vec![],
+        created_at: 500,
+        edited_at: None,
+        deleted_at: None,
+    };
+    client.merge_comments(5, vec![optimistic.clone()]);
+    assert!(!client.comments_reconciled());
+    assert_eq!(client.comments_reconciled_seq(), 0);
+    assert_eq!(client.comments_snapshot(), (5, vec![optimistic.clone()]));
+    while !matches!(events.recv().await.unwrap(), ChatEvent::CommentsCached { .. }) {}
+
+    // Authoritative sync at seq 2 advances reconciled_seq to 2 while head_seq remains 5.
+    let c2 = zeron_proto::SessionComment {
+        seq: 2,
+        rev_seq: None,
+        id: "c2".into(),
+        chat_id: "chat-1".into(),
+        author_user_id: "u2".into(),
+        body: "server".into(),
+        reply_to_message_id: None,
+        mentions: vec![],
+        created_at: 200,
+        edited_at: None,
+        deleted_at: None,
+    };
+    send(
+        &end1,
+        frame_type::COMMENTS_SYNC,
+        serde_json::json!({ "headSeq": 2, "afterSeq": 0, "count": 1 }),
+        &serde_json::to_vec(&serde_json::json!({ "comments": [c2.clone()], "headSeq": 2 })).unwrap(),
+    )
+    .await;
+    loop {
+        if let ChatEvent::CommentsSync { comments, .. } = events.recv().await.unwrap()
+            && comments.iter().any(|c| c.id == "c2")
+        {
+            break;
+        }
+    }
+    assert!(client.comments_reconciled());
+    assert_eq!(client.comments_reconciled_seq(), 2);
+    assert_eq!(client.comments_snapshot().0, 5);
+
+    // Newer edit of c5 (revSeq=7) followed by out-of-order stale COMMENT_EVENT (revSeq=6).
+    let newer_c5 = zeron_proto::SessionComment {
+        rev_seq: Some(7),
+        body: "newer".into(),
+        edited_at: Some(700),
+        ..optimistic.clone()
+    };
+    let stale_c5 = zeron_proto::SessionComment {
+        rev_seq: Some(6),
+        body: "stale".into(),
+        edited_at: Some(600),
+        ..optimistic
+    };
+    send(
+        &end1,
+        frame_type::COMMENT_EVENT,
+        serde_json::json!({ "op": "edit", "seq": 5, "id": "c5" }),
+        &serde_json::to_vec(&serde_json::json!({ "op": "edit", "comment": newer_c5 })).unwrap(),
+    )
+    .await;
+    while !matches!(events.recv().await.unwrap(), ChatEvent::CommentEvent { .. }) {}
+    send(
+        &end1,
+        frame_type::COMMENT_EVENT,
+        serde_json::json!({ "op": "edit", "seq": 5, "id": "c5" }),
+        &serde_json::to_vec(&serde_json::json!({ "op": "edit", "comment": stale_c5 })).unwrap(),
+    )
+    .await;
+    // Trigger an unrelated comment so we know the stale frame has already been processed.
+    let c8 = zeron_proto::SessionComment {
+        seq: 8,
+        ..c2
+    };
+    send(
+        &end1,
+        frame_type::COMMENT_EVENT,
+        serde_json::json!({ "op": "add", "seq": 8, "id": "c2" }),
+        &serde_json::to_vec(&serde_json::json!({ "op": "add", "comment": c8 })).unwrap(),
+    )
+    .await;
+    while !matches!(events.recv().await.unwrap(), ChatEvent::CommentEvent { .. }) {}
+    let (_, snap) = client.comments_snapshot();
+    assert_eq!(snap.iter().find(|c| c.id == "c5").unwrap().body, "newer");
+    assert_eq!(snap.iter().find(|c| c.id == "c5").unwrap().rev_seq, Some(7));
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn desired_presence_is_periodically_refreshed_every_15s_and_stops_on_left() {
+    let (p1, mut end1) = pipe_pair();
+    let (fetch, _) = fetcher(b"");
+    let sink = Arc::new(RecordingSink::default());
+
+    let join = tokio::spawn(ChatClient::connect_with_tuned(
+        connector(vec![p1]),
+        sink,
+        fetch,
+        "dev-1",
+        0,
+        ChatTuning::default(),
+    ));
+    serve_join(
+        &mut end1,
+        serde_json::json!({
+            "headSeq": 0,
+            "seqFloor": 0,
+            "checkpointSeq": 0,
+            "checkpointSize": 0
+        }),
+        &[],
+        Vec::new(),
+        false,
+    )
+    .await;
+    let client = join.await.unwrap().unwrap();
+
+    client.send_presence_state(zeron_proto::PresenceState::Viewing);
+    let initial = expect_kind(&mut end1, frame_type::PRESENCE).await;
+    assert_eq!(initial.header["state"], "viewing");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let refreshed = expect_kind(&mut end1, frame_type::PRESENCE).await;
+    assert_eq!(refreshed.header["state"], "viewing");
+
+    // Sending Left clears desired_presence and stops periodic refreshes.
+    client.send_presence_state(zeron_proto::PresenceState::Left);
+    let left = expect_kind(&mut end1, frame_type::PRESENCE).await;
+    assert_eq!(left.header["state"], "left");
+
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        end1.rx.try_recv().is_err(),
+        "no presence refresh should be sent after Left"
+    );
+
+    tokio::time::resume();
+    client.shutdown().await;
+}

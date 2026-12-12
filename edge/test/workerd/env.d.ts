@@ -23,6 +23,11 @@ declare module "cloudflare:test" {
     RELEASES: R2Bucket;
     ERRORS_DB: D1Database;
     AUTH_MODE: string;
+    CLOUD_ACCESS?: string;
+    ORG_MULTIPLAYER_ACCESS?: string;
+    ORG_DRIVING_ACCESS?: string;
+    ORG_CLOUD_ACCESS?: string;
+    ORG_CATALOG_ACCESS?: string;
     ADMIN_TOKEN: string;
     ADMIN_ACCESS?: string;
     ZERON_SUPERADMIN?: string;

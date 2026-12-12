@@ -222,8 +222,8 @@ fun sharedOwnerLabel(item: SharedChatItem, currentUserId: String? = null): Strin
     item.ownerName?.takeIf { it.isNotBlank() }
         ?: displayMemberName(item.ownerUserId, currentUserId, item)
 
-fun readOnlyBannerText(isFrozen: Boolean, isReadOnly: Boolean): String? = when {
-    isFrozen -> "Frozen shared session — read-only. Fork to continue."
+fun readOnlyBannerText(isFrozen: Boolean, isReadOnly: Boolean, canFork: Boolean = true): String? = when {
+    isFrozen -> if (canFork) "Frozen shared session — read-only. Fork to continue." else "Frozen shared session — read-only."
     isReadOnly -> "Viewer — read-only"
     else -> null
 }

@@ -7,6 +7,7 @@ local org_cloud = require("@account/org_cloud")
 local sessions = require("@account/sessions")
 local chat_store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
+local settings_store = require("@app/screens/settings/store")
 local ds = require("@ds")
 local ds_select = require("@ds/select")
 local locale = require("@ds/locale")
@@ -94,8 +95,11 @@ local function find_project(projects: { sessions.Project }, id: string?): string
 end
 
 function M.open_for(chat_id: string, msg_id: string?)
-	if chat_id == "" then
+	if chat_id == "" or not settings_store.features:peek().driving then
 		return
+	end
+	if auth.signed_in:peek() and not settings_store.policies:peek() then
+		settings_store.load_policies()
 	end
 	local share = multiplayer.peek_share_for(chat_id)
 	local sess = chat_store.session:peek()
@@ -113,11 +117,14 @@ function M.open_for(chat_id: string, msg_id: string?)
 	request_seq += 1
 	open_org = if type(acc) == "table" then acc.organization_id else nil
 	open_signed_in = type(acc) == "table" and acc.state == "signed_in"
+	local org_cloud_allowed = settings_store.features:peek().orgCloud
 	local default_scope: CloudScope = if (
 			(share and share.host_kind == "org_cloud")
 			or (sess and sess.id == chat_id and cloud.is_org_device((sess :: any).device))
 			or (org_cloud.on() and not cloud.on())
-		) and org_cloud.on()
+		)
+		and org_cloud.on()
+		and org_cloud_allowed
 		then "org"
 		else "personal"
 
@@ -159,6 +166,24 @@ function M.Modal(): Node
 	end)
 
 	ui.effect(function()
+		local f = settings_store.features:get()
+		if open:peek() and not f.driving then
+			request_seq += 1
+			open_org = nil
+			open_signed_in = false
+			ui.batch(function()
+				busy:set(false)
+				error_msg:set(nil)
+				open:set(false)
+			end)
+			return
+		end
+		if not f.orgCloud and cloud_scope:peek() == "org" then
+			cloud_scope:set("personal")
+		end
+	end)
+
+	ui.effect(function()
 		if not open:get() then
 			request_seq += 1
 			open_org = nil
@@ -193,18 +218,21 @@ function M.Modal(): Node
 		if busy:get() then
 			return false
 		end
+		if not settings_store.features:get().driving then
+			return false
+		end
 		if target_kind:get() == "local_space" then
 			local sp = space_id:get()
 			return sp ~= nil and sp ~= ""
 		end
-		if (org_cloud.on() or org_cloud.offered()) and cloud_scope:get() == "org" then
+		if settings_store.features:get().orgCloud and (org_cloud.on() or org_cloud.offered()) and cloud_scope:get() == "org" then
 			return org_cloud.on() and not org_cloud.cap_exceeded()
 		end
 		return true
 	end
 
 	local function submit()
-		if not open:peek() or busy:peek() then
+		if not open:peek() or busy:peek() or not settings_store.features:peek().driving then
 			return
 		end
 		local src = source_chat_id:peek()
@@ -229,7 +257,11 @@ function M.Modal(): Node
 		else
 			local repo = trim(cloud_repo:peek())
 			local br = trim(cloud_branch:peek())
-			local chosen_scope: CloudScope? = if org_cloud.on() or org_cloud.offered() then cloud_scope:peek() else nil
+			local org_cloud_enabled = settings_store.features:peek().orgCloud and (org_cloud.on() or org_cloud.offered())
+			local chosen_scope: CloudScope? = if org_cloud_enabled
+				then cloud_scope:peek()
+				elseif cloud.on() then "personal"
+				else nil
 			target = {
 				kind = "cloud",
 				repo_url = if repo ~= "" then repo else nil,
@@ -386,7 +418,7 @@ function M.Modal(): Node
 					w_full = true,
 					gap = "$space.3",
 					ui.show(function(): boolean
-						return org_cloud.on() or org_cloud.offered()
+						return settings_store.features:get().orgCloud and (org_cloud.on() or org_cloud.offered())
 					end, ui.column {
 						id = "fork-cloud-scope-field",
 						w_full = true,

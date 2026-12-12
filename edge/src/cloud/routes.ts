@@ -10,6 +10,7 @@ import {
 import { callDurableObjectRpc } from "../forward";
 import { json, jsonError, readJsonBody } from "../http";
 import { callOrgRoom, callUserDirectory, verifyOrgMemberAccess } from "../org-access";
+import { featureDisabledResponse, orgFeatures } from "../org-features";
 import { isRunnerReach } from "../registry-runner";
 import type { CloudAccount, CloudResult, RepoInput } from "./cloud-account";
 import type { OrgCloudAccount } from "./org-cloud-account";
@@ -60,6 +61,10 @@ type CloudEnv = Pick<
   | "AUTH_MODE"
   | "CLOUD_EDGE_URL"
   | "CLOUD_ACCESS"
+  | "ORG_MULTIPLAYER_ACCESS"
+  | "ORG_DRIVING_ACCESS"
+  | "ORG_CLOUD_ACCESS"
+  | "ORG_CATALOG_ACCESS"
   | "ORG_ROOMS"
   | "USER_DIRECTORY"
   | "WORKOS_API_KEY"
@@ -528,7 +533,17 @@ export const handleCloudRoute = async (
 };
 
 export const autoWakeCloudDevice = (
-  env: Pick<Env, "CLOUD_ACCOUNTS" | "ORG_CLOUD_ACCOUNTS" | "CLOUD_ACCESS" | "AUTH_MODE">,
+  env: Pick<
+    Env,
+    | "CLOUD_ACCOUNTS"
+    | "ORG_CLOUD_ACCOUNTS"
+    | "CLOUD_ACCESS"
+    | "AUTH_MODE"
+    | "ORG_MULTIPLAYER_ACCESS"
+    | "ORG_DRIVING_ACCESS"
+    | "ORG_CLOUD_ACCESS"
+    | "ORG_CATALOG_ACCESS"
+  >,
   ctx: Pick<ExecutionContext, "waitUntil">,
   auth: Verified,
   deviceId: string,
@@ -536,7 +551,11 @@ export const autoWakeCloudDevice = (
 ): void => {
   if (!isAnyCloudDevice(deviceId) || !auth.orgId) return;
   if (auth.kind === "runner" && !auth.deviceId) return;
-  if (!cloudOffered(env, auth)) return;
+  if (isOrgCloudDevice(deviceId)) {
+    if (!orgFeatures(env, auth).orgCloud) return;
+  } else if (!cloudOffered(env, auth)) {
+    return;
+  }
   const caller =
     auth.kind === "runner"
       ? { orgId: auth.orgId, userId: auth.userId, deviceId: auth.deviceId }
@@ -711,24 +730,11 @@ const handleOrgCloudRoute = async (
 
   const { isAdmin, policies } = access;
   const orgCap = policies.orgCloudMemberMonthlyCreditCap;
-  const offered = cloudOffered(env, { userId: auth.userId, orgId });
-  if (!offered) {
-    if (rest.length === 0 && method === "GET") {
-      return json({
-        state: "off",
-        awakeSessions: 0,
-        maxAwakeSessions: 0,
-        available: false,
-        scope: "org",
-        orgCloudEnabled: policies.orgCloudEnabled,
-        isAdmin,
-        memberMonthlyCredits: 0,
-        memberMonthlyCap: orgCap
-      });
-    }
-    const cleanup = method === "DELETE" && (rest.length === 0 || (rest.length === 2 && rest[0] === "sessions"));
-    if (!cleanup) return jsonError(404, "not_found", "Cloud isn't available for this account.");
-  }
+  const features = orgFeatures(env, { userId: auth.userId, orgId });
+  const offered =
+    features.orgCloud ||
+    env.ORG_CLOUD_ACCESS !== undefined ||
+    cloudOffered(env, { userId: auth.userId, orgId });
 
   const caller =
     auth.kind === "runner" && auth.deviceId
@@ -747,11 +753,13 @@ const handleOrgCloudRoute = async (
       ok: true as const,
       value: {
         ...status.value,
+        available: Boolean(status.value.available && offered && features.orgCloud),
         scope: "org" as const,
         orgCloudEnabled: enabledFlag,
         isAdmin,
         memberMonthlyCredits: cap.credits,
-        memberMonthlyCap: cap.cap
+        memberMonthlyCap: cap.cap,
+        features
       }
     };
   };
@@ -770,10 +778,11 @@ const handleOrgCloudRoute = async (
         orgCloudEnabled: policies.orgCloudEnabled,
         isAdmin,
         memberMonthlyCredits: 0,
-        memberMonthlyCap: orgCap
+        memberMonthlyCap: orgCap,
+        features
       });
     }
-    const available = orgCloudAvailable(env);
+    const available = orgCloudAvailable(env) && offered && features.orgCloud;
     return rpc(async () => {
       const status = await stub.status(caller);
       const adjusted =
@@ -845,6 +854,7 @@ const handleOrgCloudRoute = async (
   }
 
   if (rest.length === 1 && rest[0] === "enable" && method === "POST") {
+    if (!features.orgCloud) return featureDisabledResponse("orgCloud");
     if (!orgCloudAvailable(env)) return unavailable();
     return rpc(async () => {
       const result = await stub.enable(caller);
@@ -877,6 +887,7 @@ const handleOrgCloudRoute = async (
       });
     if (rest.length === 1 && method === "GET") return sessionRpc(async () => stub.listSessions(caller));
     if (rest.length === 1 && method === "POST") {
+      if (!features.orgCloud) return featureDisabledResponse("orgCloud");
       if (!orgCloudAvailable(env)) return unavailable();
       if (!policies.orgCloudEnabled) {
         return jsonError(403, "org_cloud_disabled", "Organization Cloud is disabled for this organization.");

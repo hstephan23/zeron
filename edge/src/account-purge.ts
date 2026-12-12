@@ -18,7 +18,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import { forgetCard } from "./card-cache";
 import { ORG_CLOUD_USER_ID, cloudAccountName, orgCloudAccountName } from "./cloud/policy";
 import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
-import { deletePrefix, PURGE_INVENTORY_PATH, PURGE_PATH } from "./room-purge";
+import { deleteOwnedSharedPrefix, deletePrefix, PURGE_INVENTORY_PATH, PURGE_PATH } from "./room-purge";
 import { userDirectoryStub, type AccountDeletionSource } from "./user-directory";
 import { deleteUserBlobs } from "./user-images";
 import { orgRoomName } from "./org-room";
@@ -91,9 +91,10 @@ const purgeRoom = async (
   ns: DurableObjectNamespace | undefined,
   name: string,
   userId: string,
-  workspace = false
+  workspace = false,
+  search = ""
 ): Promise<"purged" | "foreign" | "absent"> => {
-  const res = await roomCall(ns, name, userId, PURGE_PATH, { workspace });
+  const res = await roomCall(ns, name, userId, `${PURGE_PATH}${search}`, { workspace });
   if (!res) return "absent";
   if (res.ok) return "purged";
   if (res.status === 403) return "foreign";
@@ -118,10 +119,16 @@ export const purgeChats = async (env: PurgeEnv, userId: string, chatIds: readonl
   let purged = 0;
   let skipped = 0;
   for (const chatId of chatIds) {
-    const chat = await purgeRoom(env.CHAT_ROOMS, `chat2/${chatId}`, userId);
+    const chat = await purgeRoom(env.CHAT_ROOMS, `chat2/${chatId}`, userId, false, `?chatId=${encodeURIComponent(chatId)}`);
     const legacy = await purgeRoom(env.SESSION_ROOMS, `s2/${chatId}`, userId);
     if (chat === "foreign" || legacy === "foreign") skipped++;
-    else purged++;
+    else {
+      if (env.BLOBS) {
+        await deleteOwnedSharedPrefix(env.BLOBS, `attachments/chat/${chatId}/`, userId);
+        await deleteOwnedSharedPrefix(env.BLOBS, `blob/chat/${chatId}/`, userId);
+      }
+      purged++;
+    }
   }
   return { purged, skipped };
 };

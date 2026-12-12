@@ -76,6 +76,7 @@ final class AppModel {
     private(set) var sharedChats: [SharedChatItem] = []
     private(set) var sharedFeedState: SubscriptionState = .unknown
     private(set) var orgPolicies: OrgPolicies = .defaultPolicies
+    private(set) var orgFeatures: OrgFeatures = .defaultFeatures
     private(set) var connectivity: Connectivity?
     private(set) var live = LiveCounts()
     private var rows: [String: SessionRow] = [:]
@@ -301,6 +302,7 @@ final class AppModel {
         sharedById = [:]
         sharedFeedState = .unknown
         orgPolicies = .defaultPolicies
+        orgFeatures = .defaultFeatures
         rows = [:]
         rawProjects = []
         lastHosts = []
@@ -451,6 +453,7 @@ final class AppModel {
         let nextShared = client.sharedChats().sorted { $0.lastActivityAt > $1.lastActivityAt }
         let nextFeedState = client.sharedFeedState()
         let nextPolicies = client.orgPolicies()
+        let nextFeatures = client.orgFeatures()
         let nextSharedById = Dictionary(nextShared.map { ($0.chatId, $0) }, uniquingKeysWith: { a, _ in a })
         var counts = LiveCounts()
         var seen = Set<String>()
@@ -461,7 +464,10 @@ final class AppModel {
         let rowsChanged = all.count != rows.count || all.contains { rows[$0.key]?.revision != $0.value.revision }
         rows = all
         let hosts = hostOptions
-        let sharedChanged = nextShared != sharedChats || nextFeedState != sharedFeedState || nextPolicies != orgPolicies
+        let sharedChanged = nextShared != sharedChats
+            || nextFeedState != sharedFeedState
+            || nextPolicies != orgPolicies
+            || nextFeatures != orgFeatures
         let changed = rowsChanged || page != frontPage || archivedVMs != archived || counts != live || hosts != lastHosts || sharedChanged
         lastHosts = hosts
         live = counts
@@ -472,6 +478,7 @@ final class AppModel {
         sharedById = nextSharedById
         sharedFeedState = nextFeedState
         orgPolicies = nextPolicies
+        orgFeatures = nextFeatures
         if changed { observers.values.forEach { $0() } }
         workspaceObservers.values.forEach { $0() }
         sweepIdle(pinsReady: ws.pinsReady)
@@ -788,18 +795,19 @@ final class AppModel {
             return false
         }) ?? localSpaces.first(where: \.online) ?? localSpaces.first
 
-        if shared?.hostKind == .orgCloud, orgPolicies.orgCloudEnabled {
+        let allowOrgCloud = orgPolicies.orgCloudEnabled && orgFeatures.orgCloud
+        if shared?.hostKind == .orgCloud, allowOrgCloud {
             return .cloud(repoUrl: sourceRepo, branch: sourceBranch, scope: .org)
         }
         if shared?.hostKind == .personalCloud || row?.isCloud == true {
             if cloud.available || isDemo {
                 return .cloud(repoUrl: sourceRepo, branch: sourceBranch, scope: .personal)
             }
-            if orgPolicies.orgCloudEnabled {
+            if allowOrgCloud {
                 return .cloud(repoUrl: sourceRepo, branch: sourceBranch, scope: .org)
             }
         }
-        if orgPolicies.orgCloudEnabled {
+        if allowOrgCloud {
             return .cloud(repoUrl: sourceRepo, branch: sourceBranch, scope: .org)
         }
         if let space = matchedLocal {

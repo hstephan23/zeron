@@ -1198,6 +1198,8 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func forkChat(sourceChatId: String, target: ForkTarget, atMessageId: String?) async throws  -> ForkChatResult
     
+    func orgFeatures()  -> OrgFeatures
+    
     func orgPolicies()  -> OrgPolicies
     
     func sharedChats()  -> [SharedChatItem]
@@ -2396,6 +2398,15 @@ open func forkChat(sourceChatId: String, target: ForkTarget, atMessageId: String
             liftFunc: FfiConverterTypeForkChatResult_lift,
             errorHandler: FfiConverterTypeCoreError_lift
         )
+}
+    
+open func orgFeatures() -> OrgFeatures  {
+    return try!  FfiConverterTypeOrgFeatures_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_org_features(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
 open func orgPolicies() -> OrgPolicies  {
@@ -9625,6 +9636,68 @@ public func FfiConverterTypeOrbFrame_lift(_ buf: RustBuffer) throws -> OrbFrame 
 #endif
 public func FfiConverterTypeOrbFrame_lower(_ value: OrbFrame) -> RustBuffer {
     return FfiConverterTypeOrbFrame.lower(value)
+}
+
+
+public struct OrgFeatures: Equatable, Hashable {
+    public var multiplayer: Bool
+    public var driving: Bool
+    public var orgCloud: Bool
+    public var orgCatalog: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(multiplayer: Bool, driving: Bool, orgCloud: Bool, orgCatalog: Bool) {
+        self.multiplayer = multiplayer
+        self.driving = driving
+        self.orgCloud = orgCloud
+        self.orgCatalog = orgCatalog
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension OrgFeatures: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOrgFeatures: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OrgFeatures {
+        return
+            try OrgFeatures(
+                multiplayer: FfiConverterBool.read(from: &buf), 
+                driving: FfiConverterBool.read(from: &buf), 
+                orgCloud: FfiConverterBool.read(from: &buf), 
+                orgCatalog: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OrgFeatures, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.multiplayer, into: &buf)
+        FfiConverterBool.write(value.driving, into: &buf)
+        FfiConverterBool.write(value.orgCloud, into: &buf)
+        FfiConverterBool.write(value.orgCatalog, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOrgFeatures_lift(_ buf: RustBuffer) throws -> OrgFeatures {
+    return try FfiConverterTypeOrgFeatures.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOrgFeatures_lower(_ value: OrgFeatures) -> RustBuffer {
+    return FfiConverterTypeOrgFeatures.lower(value)
 }
 
 
@@ -21354,6 +21427,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_fork_chat() != 3648) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_org_features() != 21578) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_org_policies() != 60175) {

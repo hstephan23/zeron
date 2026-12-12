@@ -240,7 +240,7 @@ impl LiveBackend {
         let edge = inner.config.edge_base().to_owned();
         let store = Arc::new(store);
         Self {
-            relay: relay::Relay::new(inner, &edge, bearer),
+            relay: relay::Relay::new(inner, &edge, inner.credentials.org_id(), bearer),
             direct: std::sync::OnceLock::new(),
             escorts: escort::Escorts::new(&inner.config.data_dir),
             held: held::HeldSends::default(),
@@ -390,6 +390,12 @@ impl LiveBackend {
             org.redial();
         }
         zeron_sync::wake::notify_online();
+    }
+
+    pub(crate) fn org_removed_share_version(&self, chat_id: &str) -> Option<u64> {
+        lock(&self.org)
+            .as_ref()
+            .and_then(|org| org.removed_share_version(chat_id))
     }
 
     fn flush_registry_now_with(&self, inner: Option<&ClientInner>) {

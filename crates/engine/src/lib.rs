@@ -1209,6 +1209,41 @@ impl Engine {
         });
         tokio::task::yield_now().await;
         core.previews.start(projects, preview_signaling).await?;
+        if edge_enabled {
+            if let Some(session) = runner::session() {
+                core.previews
+                    .sync_shared_chats(vec![(session.chat_id.clone(), true)]);
+            } else {
+                let previews = core.previews.clone();
+                let mut shares_rx = core.org_sync.watch_shares();
+                let device_id = core.device_id.clone();
+                let shared_rooms = move |shares: &[zeron_proto::ShareSummary]| -> Vec<(String, bool)> {
+                    shares
+                        .iter()
+                        .filter(|share| !share.frozen)
+                        .filter_map(|share| {
+                            if share.role == zeron_proto::ShareRole::Owner
+                                && share.host_device_id == device_id
+                            {
+                                Some((share.chat_id.clone(), true))
+                            } else if share.role != zeron_proto::ShareRole::Owner {
+                                Some((share.chat_id.clone(), false))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                let initial = shared_rooms(&shares_rx.borrow_and_update());
+                previews.sync_shared_chats(initial);
+                tokio::spawn(async move {
+                    while shares_rx.changed().await.is_ok() {
+                        let rooms = shared_rooms(&shares_rx.borrow_and_update());
+                        previews.sync_shared_chats(rooms);
+                    }
+                });
+            }
+        }
         let quiescent = core.update_quiescence(runner::is_cloud_platform());
         core.harness_updates.set_compatibility_feed(format!(
             "{}/releases/harness-compatibility.json",

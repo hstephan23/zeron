@@ -11,6 +11,15 @@ extension OrgPolicies {
     )
 }
 
+extension OrgFeatures {
+    static let defaultFeatures = OrgFeatures(
+        multiplayer: true,
+        driving: true,
+        orgCloud: true,
+        orgCatalog: true
+    )
+}
+
 enum MultiplayerFormat {
     static func roleLabel(_ role: ShareRole) -> String {
         switch role {
@@ -387,16 +396,19 @@ final class ReadOnlyBannerView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(frozen: Bool, readOnly: Bool) {
+    func configure(frozen: Bool, readOnly: Bool, canFork: Bool = true) {
         if frozen {
             icon.image = UIImage(systemName: "snowflake", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
             icon.tintColor = Palette.warning
-            label.text = "Frozen shared session — read-only. Fork to continue working."
+            label.text = canFork
+                ? "Frozen shared session — read-only. Fork to continue working."
+                : "Frozen shared session — read-only."
         } else {
             icon.image = UIImage(systemName: "lock.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
             icon.tintColor = Palette.secondary
             label.text = "Viewer — read-only"
         }
+        forkButton.isHidden = !canFork
         isHidden = !(frozen || readOnly)
     }
 }

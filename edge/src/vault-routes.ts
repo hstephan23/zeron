@@ -22,6 +22,7 @@ import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { cloudAccountName, isOrgCloudDevice, orgCloudAccountName } from "./cloud/policy";
 import { verifyOrgMemberAccess } from "./org-access";
+import { featureDisabledResponse, orgFeatures } from "./org-features";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -158,6 +159,9 @@ export const handleVaultRoute = async (
     const perm = orgVaultRoutePolicy(method, rest, auth.kind);
     const access = await verifyOrgMemberAccess(env, auth, orgId, perm.requireAdmin, perm.allowRunner);
     if (access.denied) return access.denied;
+    if (isOrgVaultFeatureGatedWrite(method, rest) && !orgFeatures(env, { userId: auth.userId, orgId }).orgCloud) {
+      return featureDisabledResponse("orgCloud");
+    }
     if (perm.localLease && !access.policies.allowLocalVaultLeases) {
       return json(
         {
@@ -307,6 +311,9 @@ export const handleVaultRoute = async (
     if (b instanceof Response) return b;
     if (typeof b.disabled !== "boolean") return bad("Expected {disabled: boolean}.");
     const disabled = b.disabled;
+    if (isOrgRoute && !disabled && !orgFeatures(env, { userId: auth.userId, orgId }).orgCloud) {
+      return featureDisabledResponse("orgCloud");
+    }
     return call(() => vault.setDisabled(caller, disabled));
   }
 
@@ -554,6 +561,36 @@ export const handleVaultRoute = async (
   }
 
   return json({ error: "not_found" }, 404);
+};
+
+const isOrgVaultFeatureGatedWrite = (method: string, rest: readonly string[]): boolean => {
+  if (rest[0] === "credentials" && rest.length === 2 && (method === "PUT" || method === "PATCH")) {
+    return true;
+  }
+  if (
+    rest[0] === "accounts" &&
+    ((rest.length === 3 && rest[2] === "active" && method === "POST") ||
+      (rest.length === 3 && method === "PATCH"))
+  ) {
+    return true;
+  }
+  if (rest[0] === "devices" && rest[1] === "enroll" && rest.length === 2 && method === "POST") {
+    return true;
+  }
+  if ((rest[0] === "grant" || rest[0] === "grants") && rest.length === 1 && method === "POST") {
+    return true;
+  }
+  if (rest[0] === "github" && rest[1] === "device" && method === "POST") {
+    return true;
+  }
+  if (
+    rest[0] === "connections" &&
+    ((rest.length === 2 && (rest[1] === "grant" || rest[1] === "grants") && method === "POST") ||
+      (rest.length === 2 && (method === "PUT" || method === "PATCH")))
+  ) {
+    return true;
+  }
+  return false;
 };
 
 const orgVaultRoutePolicy = (

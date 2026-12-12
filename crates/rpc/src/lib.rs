@@ -530,7 +530,6 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::USE_THEME
             | methods::WATCH_SHARED_CHATS
             | methods::GET_CHAT_SHARE
-            | methods::WATCH_CHAT_COMMENTS
             | methods::WATCH_CHAT_PRESENCE
             | methods::GET_ORG_POLICIES
     )
@@ -1214,17 +1213,18 @@ mod tests {
         let allowed_read_only = [
             methods::WATCH_SHARED_CHATS,
             methods::GET_CHAT_SHARE,
-            methods::WATCH_CHAT_COMMENTS,
             methods::WATCH_CHAT_PRESENCE,
             methods::GET_ORG_POLICIES,
         ];
         for method in allowed_read_only {
             assert!(agent_allowed(method), "{method} must be allowed for agents");
         }
+        assert!(!agent_allowed(methods::WATCH_CHAT_COMMENTS));
         assert!(local_only(methods::GET_ORG_POLICIES));
         assert!(peer_refused(methods::GET_ORG_POLICIES, &serde_json::Value::Null));
 
         let forbidden_mutations_and_org = [
+            methods::WATCH_CHAT_COMMENTS,
             methods::POST_CHAT_COMMENT,
             methods::EDIT_CHAT_COMMENT,
             methods::DELETE_CHAT_COMMENT,

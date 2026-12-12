@@ -1,6 +1,7 @@
 import { bearerFromRequest, verifyToken } from "./auth";
 import { forgetCard } from "./card-cache";
 import type { Env } from "./env";
+import { orgFeatures } from "./org-features";
 import {
   captureWorkerError,
   CloudflareInternalDurableObjectError,
@@ -137,7 +138,14 @@ export const handleAuthRoute = async (
     if (caller.kind === "runner") return json({ error: "forbidden" }, 403);
     if (request.method === "GET") {
       try {
-        return json({ orgs: await listOrgs(apiKey, caller.userId) });
+        const orgs = await listOrgs(apiKey, caller.userId);
+        return json({
+          orgs: orgs.map((org) => ({
+            ...org,
+            features: orgFeatures(env, { userId: caller.userId, orgId: org.organizationId })
+          })),
+          features: orgFeatures(env, { userId: caller.userId, orgId: caller.orgId })
+        });
       } catch (e) {
         return authFailed(e);
       }

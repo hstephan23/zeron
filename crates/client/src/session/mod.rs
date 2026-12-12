@@ -128,6 +128,53 @@ pub enum QueueEditFinish {
     Unavailable,
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CommentCache {
+    head_seq: u64,
+    comments: HashMap<String, zeron_proto::SessionComment>,
+}
+
+impl CommentCache {
+    pub(crate) fn head_seq(&self) -> u64 {
+        self.head_seq
+    }
+
+    pub(crate) fn merge(
+        &mut self,
+        head_seq: u64,
+        incoming: Vec<zeron_proto::SessionComment>,
+    ) -> bool {
+        let mut changed = false;
+        if head_seq > self.head_seq {
+            self.head_seq = head_seq;
+            changed = true;
+        }
+        for comment in incoming {
+            let watermark = comment.watermark();
+            if watermark > self.head_seq {
+                self.head_seq = watermark;
+                changed = true;
+            }
+            if let Some(merged) =
+                zeron_proto::merge_session_comment(self.comments.get(&comment.id), comment)
+            {
+                let id = merged.id.clone();
+                if self.comments.get(&id) != Some(&merged) {
+                    self.comments.insert(id, merged);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn list(&self) -> Vec<zeron_proto::SessionComment> {
+        let mut comments: Vec<_> = self.comments.values().cloned().collect();
+        comments.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+        comments
+    }
+}
+
 struct CoreState {
     tracker: Tracker,
     queue: Vec<QueuedMessage>,
@@ -144,6 +191,7 @@ struct CoreState {
     last_submitted: Option<String>,
     transfer_progress: Option<f64>,
     hydrated: bool,
+    comment_cache: CommentCache,
     transcript_revision: u64,
     composer_revision: u64,
 }
@@ -229,6 +277,7 @@ impl SessionCore {
                 last_submitted: None,
                 transfer_progress: None,
                 hydrated: false,
+                comment_cache: CommentCache::default(),
                 transcript_revision: 0,
                 composer_revision: 0,
             }),
@@ -489,18 +538,28 @@ impl SessionCore {
         let host_kind = meta
             .as_ref()
             .map_or(zeron_proto::SessionHostKind::Unknown, |m| m.host_kind);
-        let (presence, comments, comments_state) = if let Some(room) = self.room() {
+        enum CommentSource {
+            Room {
+                head_seq: u64,
+                comments: Vec<zeron_proto::SessionComment>,
+            },
+            Demo(Vec<zeron_proto::SessionComment>),
+            CachedOnly,
+        }
+        let (presence, comment_source, comments_state) = if let Some(room) = self.room() {
+            let (head_seq, comments) = room.comments_snapshot();
             (
                 room.presence_snapshot(),
-                room.comments_snapshot().1,
+                CommentSource::Room { head_seq, comments },
                 room.comments_state(),
             )
         } else if let Some(demo) = client.demo() {
-            demo.multiplayer_state_for(&self.chat_id)
+            let (presence, comments, comments_state) = demo.multiplayer_state_for(&self.chat_id);
+            (presence, CommentSource::Demo(comments), comments_state)
         } else {
             (
                 Vec::new(),
-                Vec::new(),
+                CommentSource::CachedOnly,
                 if client.live().is_some() {
                     zeron_proto::SubscriptionState::Loading
                 } else {
@@ -514,6 +573,14 @@ impl SessionCore {
         let mut ran_uploads: Vec<String> = Vec::new();
         {
             let mut st = lock(&self.state);
+            let comments = match comment_source {
+                CommentSource::Room { head_seq, comments } => {
+                    st.comment_cache.merge(head_seq, comments);
+                    st.comment_cache.list()
+                }
+                CommentSource::Demo(comments) => comments,
+                CommentSource::CachedOnly => st.comment_cache.list(),
+            };
             send_before = oldest_state(&st.pending);
             let change = st.tracker.refresh(self.doc.doc(), &dirty);
             if dirty.queue {
@@ -1398,14 +1465,42 @@ impl SessionHandle {
 
     pub fn comments(&self) -> Vec<zeron_proto::SessionComment> {
         if let Some(room) = self.core.room() {
-            room.comments_snapshot().1
+            let (head_seq, comments) = room.comments_snapshot();
+            let mut st = lock(&self.core.state);
+            st.comment_cache.merge(head_seq, comments);
+            st.comment_cache.list()
         } else if let Ok(client) = self.core.client()
             && let Some(demo) = client.demo()
         {
             demo.multiplayer_state_for(&self.core.chat_id).1
         } else {
-            self.snapshot().comments.clone()
+            lock(&self.core.state).comment_cache.list()
         }
+    }
+
+    pub fn comments_head_seq(&self) -> u64 {
+        if let Some(room) = self.core.room() {
+            let (head_seq, comments) = room.comments_snapshot();
+            let mut st = lock(&self.core.state);
+            st.comment_cache.merge(head_seq, comments);
+            return st.comment_cache.head_seq();
+        }
+        lock(&self.core.state).comment_cache.head_seq()
+    }
+
+    #[doc(hidden)]
+    pub fn merge_comments_snapshot(
+        &self,
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+    ) -> Vec<zeron_proto::SessionComment> {
+        let list = {
+            let mut st = lock(&self.core.state);
+            st.comment_cache.merge(head_seq, comments);
+            st.comment_cache.list()
+        };
+        self.core.refresh();
+        list
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -1455,6 +1550,9 @@ impl SessionHandle {
             .map_err(|e| ClientError::Network(e.to_string()))?;
         let comment = parse_comment_response(status, &text, "post comment")?
             .ok_or_else(|| ClientError::HostError("post comment: empty response".into()))?;
+        lock(&self.core.state)
+            .comment_cache
+            .merge(0, vec![comment.clone()]);
         if let Some(room) = self.core.room() {
             room.merge_comments(0, vec![comment.clone()]);
         }
@@ -1495,6 +1593,9 @@ impl SessionHandle {
             .map_err(|e| ClientError::Network(e.to_string()))?;
         let comment = parse_comment_response(status, &text, "edit comment")?
             .ok_or_else(|| ClientError::HostError("edit comment: empty response".into()))?;
+        lock(&self.core.state)
+            .comment_cache
+            .merge(0, vec![comment.clone()]);
         if let Some(room) = self.core.room() {
             room.merge_comments(0, vec![comment.clone()]);
         }
@@ -1526,15 +1627,23 @@ impl SessionHandle {
             .await
             .map_err(|e| ClientError::Network(e.to_string()))?;
         let parsed = parse_comment_response(status, &text, "delete comment")?;
-        if let Some(room) = self.core.room() {
-            if let Some(tombstone) = parsed {
+        if let Some(tombstone) = parsed {
+            lock(&self.core.state)
+                .comment_cache
+                .merge(0, vec![tombstone.clone()]);
+            if let Some(room) = self.core.room() {
                 room.merge_comments(0, vec![tombstone]);
-            } else if let Some(mut existing) = self
-                .comments()
-                .into_iter()
-                .find(|c| c.id == comment_id)
-            {
-                existing.deleted_at = Some(now_ms());
+            }
+        } else if let Some(mut existing) = self
+            .comments()
+            .into_iter()
+            .find(|c| c.id == comment_id)
+        {
+            existing.deleted_at = Some(now_ms());
+            lock(&self.core.state)
+                .comment_cache
+                .merge(0, vec![existing.clone()]);
+            if let Some(room) = self.core.room() {
                 room.merge_comments(0, vec![existing]);
             }
         }
@@ -2243,6 +2352,7 @@ mod setup_placeholder_tests {
             last_submitted: None,
             transfer_progress: None,
             hydrated: true,
+            comment_cache: CommentCache::default(),
             transcript_revision: 0,
             composer_revision: 0,
         };
@@ -2367,5 +2477,52 @@ mod setup_placeholder_tests {
         st.commands[0].status = SessionCommandStatus::Rejected;
         derive_pending(&mut st, "phone", false, true, late);
         assert_eq!(st.pending[0].state, SendState::Failed);
+    }
+
+    fn make_comment(id: &str, seq: u64, rev_seq: Option<u64>, body: &str, deleted_at: Option<i64>) -> zeron_proto::SessionComment {
+        zeron_proto::SessionComment {
+            seq,
+            rev_seq,
+            id: id.into(),
+            chat_id: "c1".into(),
+            author_user_id: "u1".into(),
+            body: body.into(),
+            reply_to_message_id: None,
+            mentions: Vec::new(),
+            created_at: 100,
+            edited_at: rev_seq.map(|_| 200),
+            deleted_at,
+        }
+    }
+
+    #[test]
+    fn comment_cache_rejects_stale_snapshots_and_preserves_tombstones() {
+        let mut cache = CommentCache::default();
+        let initial = make_comment("cmt-1", 3, None, "v1", None);
+        assert!(cache.merge(3, vec![initial.clone()]));
+        assert_eq!(cache.head_seq(), 3);
+
+        // Newer edit arrives with rev_seq = 5 and higher head_seq.
+        let edited = make_comment("cmt-1", 3, Some(5), "v2-edited", None);
+        assert!(cache.merge(6, vec![edited.clone()]));
+        assert_eq!(cache.head_seq(), 6);
+        assert_eq!(cache.list()[0].body, "v2-edited");
+
+        // Delayed lower-watermark snapshot must not rewind body or head_seq.
+        assert!(!cache.merge(2, vec![initial.clone()]));
+        assert_eq!(cache.head_seq(), 6);
+        assert_eq!(cache.list()[0].body, "v2-edited");
+
+        // Deletion tombstone wins over equal-watermark live comment and survives stale snapshots.
+        let deleted = make_comment("cmt-1", 3, Some(8), "v2-edited", Some(900));
+        assert!(cache.merge(8, vec![deleted]));
+        assert_eq!(cache.head_seq(), 8);
+        assert!(cache.list()[0].deleted_at.is_some());
+
+        let stale_live_same_wm = make_comment("cmt-1", 3, Some(8), "resurrected", None);
+        assert!(!cache.merge(4, vec![stale_live_same_wm, initial]));
+        assert_eq!(cache.head_seq(), 8);
+        assert!(cache.list()[0].deleted_at.is_some());
+        assert_eq!(cache.list()[0].body, "v2-edited");
     }
 }

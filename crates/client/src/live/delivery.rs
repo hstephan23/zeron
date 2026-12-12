@@ -93,7 +93,11 @@ async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
         let result = async {
             let token = inner.tokens.bearer().await?;
             let response = crate::auth::http()
-                .post(super::urls::nudge(&live.edge, &row.device_id))
+                .post(super::urls::nudge(
+                    &live.edge,
+                    inner.credentials.org_id(),
+                    &row.device_id,
+                ))
                 .bearer_auth(token)
                 .json(&serde_json::json!({ "chatId": chat }))
                 .timeout(Duration::from_secs(10))

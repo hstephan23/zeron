@@ -904,7 +904,9 @@ local function org_cloud_overview(): Node
 								disable_open:set(true)
 							end,
 						},
-						ds.Button {
+						ui.show(function(): boolean
+							return store.features:get().orgCloud
+						end, ds.Button {
 							ui.t("settings.cloud.org.enable"),
 							tone = "primary",
 							size = "sm",
@@ -923,7 +925,7 @@ local function org_cloud_overview(): Node
 									end
 								end)
 							end,
-						}
+						})
 					)),
 				},
 			},
@@ -1134,6 +1136,9 @@ function M.view(): Node
 			org_vault.load()
 			store.load_org()
 			store.load_members()
+			if not store.policies:peek() then
+				store.load_policies(org)
+			end
 		elseif cur_tab ~= "org" then
 			loaded_tab = cur_tab
 			loaded_org = org

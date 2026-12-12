@@ -522,5 +522,335 @@ async fn live_fork_chat_relays_fork_rpc_and_registers_personal_chat() {
     .await
     .unwrap();
     assert_eq!(cloud_res.copied_messages, 4);
+    assert!(
+        edge.relay_uris()
+            .iter()
+            .any(|uri| uri.contains("scope=org")),
+        "expected Relay LinkCache to connect with org scope, got {:?}",
+        edge.relay_uris()
+    );
+    client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn org_features_sync_from_hello_and_reset_on_auth_rejection() {
+    let edge = MockEdge::start().await;
+    let disabled = zeron_proto::OrgFeatures {
+        multiplayer: false,
+        driving: false,
+        org_cloud: false,
+        org_catalog: false,
+    };
+    edge.set_org_features(disabled.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path(), Arc::new(NullListener));
+
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        let disabled = disabled.clone();
+        move || {
+            wait_for("org features sync", Duration::from_secs(10), || {
+                client.shared_feed_state() == SubscriptionState::Ready
+                    && client.org_features() == disabled
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    edge.close_org_forbidden();
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("features reset on auth reject", Duration::from_secs(10), || {
+                client.shared_feed_state() == SubscriptionState::Failed
+                    && client.org_features() == zeron_proto::OrgFeatures::default()
+            })
+        }
+    })
+    .await
+    .unwrap();
+    client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_comment_snapshot_cannot_rewind_edits_or_deletions() {
+    let edge = MockEdge::start().await;
+    edge.upsert_org_share(sample_share(CHAT_SHARED, ShareRole::Driver, false));
+    let initial = zeron_proto::SessionComment {
+        seq: 1,
+        rev_seq: None,
+        id: "cmt-1".into(),
+        chat_id: CHAT_SHARED.into(),
+        author_user_id: "user-1".into(),
+        body: "Initial body".into(),
+        reply_to_message_id: None,
+        mentions: Vec::new(),
+        created_at: 1_000,
+        edited_at: None,
+        deleted_at: None,
+    };
+    edge.inject_chat_comments(CHAT_SHARED, vec![initial.clone()]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path(), Arc::new(NullListener));
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("shared session", Duration::from_secs(10), || {
+                client.shared_feed_state() == SubscriptionState::Ready
+                    && !client.shared_chats().is_empty()
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    let session = client.open_session(CHAT_SHARED).unwrap();
+    tokio::task::spawn_blocking({
+        let session = session.clone();
+        move || {
+            wait_for("initial comment", Duration::from_secs(5), || {
+                session.comments().iter().any(|c| c.id == "cmt-1")
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    let edited = session
+        .edit_comment("cmt-1".into(), "Updated body".into())
+        .await
+        .unwrap();
+    let edited_wm = edited.watermark();
+    assert!(edited_wm > 1);
+
+    // Delayed WS snapshot with lower head_seq + older body must not overwrite edited state.
+    edge.inject_stale_chat_comments_sync(CHAT_SHARED, 1, vec![initial.clone()]);
+    let flush_live = zeron_proto::SessionComment {
+        seq: edited_wm + 10,
+        rev_seq: None,
+        id: "cmt-flush-1".into(),
+        chat_id: CHAT_SHARED.into(),
+        author_user_id: "user-owner".into(),
+        body: "flush".into(),
+        reply_to_message_id: None,
+        mentions: Vec::new(),
+        created_at: 2_000,
+        edited_at: None,
+        deleted_at: None,
+    };
+    edge.inject_chat_comments(CHAT_SHARED, vec![flush_live]);
+    tokio::task::spawn_blocking({
+        let session = session.clone();
+        move || {
+            wait_for("flush comment 1", Duration::from_secs(5), || {
+                session.comments().iter().any(|c| c.id == "cmt-flush-1")
+            })
+        }
+    })
+    .await
+    .unwrap();
+    let after_stale_edit = session
+        .comments()
+        .into_iter()
+        .find(|c| c.id == "cmt-1")
+        .unwrap();
+    assert_eq!(after_stale_edit.body, "Updated body");
+    assert!(session.comments_head_seq() >= edited_wm);
+
+    // Direct stale snapshot merge at SessionHandle is also rejected.
+    session.merge_comments_snapshot(1, vec![initial.clone()]);
+    let still_edited = session
+        .comments()
+        .into_iter()
+        .find(|c| c.id == "cmt-1")
+        .unwrap();
+    assert_eq!(still_edited.body, "Updated body");
+
+    // Delete comment, then inject delayed un-deleted snapshot (lower & equal watermark).
+    session.delete_comment("cmt-1".into()).await.unwrap();
+    let deleted_wm = session
+        .comments()
+        .into_iter()
+        .find(|c| c.id == "cmt-1")
+        .unwrap()
+        .watermark();
+    let stale_equal_wm_live = zeron_proto::SessionComment {
+        seq: initial.seq,
+        rev_seq: Some(deleted_wm),
+        id: "cmt-1".into(),
+        chat_id: CHAT_SHARED.into(),
+        author_user_id: "user-1".into(),
+        body: "Resurrected".into(),
+        reply_to_message_id: None,
+        mentions: Vec::new(),
+        created_at: 1_000,
+        edited_at: Some(2_500),
+        deleted_at: None,
+    };
+    edge.inject_stale_chat_comments_sync(CHAT_SHARED, 1, vec![initial, stale_equal_wm_live]);
+    let flush_live_2 = zeron_proto::SessionComment {
+        seq: deleted_wm + 20,
+        rev_seq: None,
+        id: "cmt-flush-2".into(),
+        chat_id: CHAT_SHARED.into(),
+        author_user_id: "user-owner".into(),
+        body: "flush 2".into(),
+        reply_to_message_id: None,
+        mentions: Vec::new(),
+        created_at: 3_000,
+        edited_at: None,
+        deleted_at: None,
+    };
+    edge.inject_chat_comments(CHAT_SHARED, vec![flush_live_2]);
+    tokio::task::spawn_blocking({
+        let session = session.clone();
+        move || {
+            wait_for("flush comment 2", Duration::from_secs(5), || {
+                session.comments().iter().any(|c| c.id == "cmt-flush-2")
+            })
+        }
+    })
+    .await
+    .unwrap();
+    let after_stale_delete = session
+        .comments()
+        .into_iter()
+        .find(|c| c.id == "cmt-1")
+        .unwrap();
+    assert!(after_stale_delete.deleted_at.is_some());
+    assert_eq!(after_stale_delete.body, "Updated body");
+    client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_share_rollback_and_versioned_tombstone_protection() {
+    let edge = MockEdge::start().await;
+    let mut initial = sample_share(CHAT_SHARED, ShareRole::Driver, false);
+    initial.acl_version = 1;
+    edge.upsert_org_share(initial);
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path(), Arc::new(NullListener));
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("initial share", Duration::from_secs(10), || {
+                client.shared_chats().len() == 1
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    // Advance share to frozen Viewer at acl_version = 4.
+    let mut frozen_v4 = sample_share(CHAT_SHARED, ShareRole::Viewer, true);
+    frozen_v4.acl_version = 4;
+    edge.upsert_org_share(frozen_v4);
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("frozen v4", Duration::from_secs(5), || {
+                client
+                    .shared_chats()
+                    .iter()
+                    .any(|s| s.chat_id == CHAT_SHARED && s.frozen && s.acl_version == 4)
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    // Send delayed stale upsert (acl_version = 2, unfrozen Driver) + marker share to flush WS order.
+    let mut stale_v2 = sample_share(CHAT_SHARED, ShareRole::Driver, false);
+    stale_v2.acl_version = 2;
+    edge.send_org_share_upsert_untracked(stale_v2);
+    let mut marker = sample_share("share-marker-1", ShareRole::Viewer, false);
+    marker.acl_version = 1;
+    edge.upsert_org_share(marker);
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("marker 1", Duration::from_secs(5), || {
+                client
+                    .shared_chats()
+                    .iter()
+                    .any(|s| s.chat_id == "share-marker-1")
+            })
+        }
+    })
+    .await
+    .unwrap();
+    let current = client
+        .shared_chats()
+        .into_iter()
+        .find(|s| s.chat_id == CHAT_SHARED)
+        .unwrap();
+    assert!(current.frozen);
+    assert_eq!(current.role, ShareRole::Viewer);
+    assert_eq!(current.acl_version, 4);
+
+    // Versioned removal at acl_version = 5 blocks stale v5 resurrection.
+    edge.remove_org_share_versioned(CHAT_SHARED, 5);
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("share removed", Duration::from_secs(5), || {
+                client
+                    .shared_chats()
+                    .iter()
+                    .all(|s| s.chat_id != CHAT_SHARED)
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut stale_v5 = sample_share(CHAT_SHARED, ShareRole::Driver, false);
+    stale_v5.acl_version = 5;
+    edge.send_org_share_upsert_untracked(stale_v5);
+    let mut marker2 = sample_share("share-marker-2", ShareRole::Viewer, false);
+    marker2.acl_version = 1;
+    edge.upsert_org_share(marker2);
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("marker 2", Duration::from_secs(5), || {
+                client
+                    .shared_chats()
+                    .iter()
+                    .any(|s| s.chat_id == "share-marker-2")
+            })
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        client
+            .shared_chats()
+            .iter()
+            .all(|s| s.chat_id != CHAT_SHARED),
+        "tombstone must reject <=5 resurrection"
+    );
+
+    // Strictly newer v6 re-share restores the chat cleanly.
+    let mut reshare_v6 = sample_share(CHAT_SHARED, ShareRole::Driver, false);
+    reshare_v6.acl_version = 6;
+    edge.upsert_org_share(reshare_v6);
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            wait_for("reshared v6", Duration::from_secs(5), || {
+                client
+                    .shared_chats()
+                    .iter()
+                    .any(|s| s.chat_id == CHAT_SHARED && s.acl_version == 6 && !s.frozen)
+            })
+        }
+    })
+    .await
+    .unwrap();
     client.shutdown();
 }

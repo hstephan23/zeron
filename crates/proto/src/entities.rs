@@ -1369,6 +1369,34 @@ impl Default for OrgPolicies {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgFeatures {
+    #[serde(default = "default_true")]
+    pub multiplayer: bool,
+    #[serde(default = "default_true")]
+    pub driving: bool,
+    #[serde(default = "default_true")]
+    pub org_cloud: bool,
+    #[serde(default = "default_true")]
+    pub org_catalog: bool,
+}
+
+impl Default for OrgFeatures {
+    fn default() -> Self {
+        Self {
+            multiplayer: true,
+            driving: true,
+            org_cloud: true,
+            org_catalog: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PendingInvitation {
@@ -1971,6 +1999,31 @@ impl SessionComment {
     pub fn watermark(&self) -> u64 {
         self.rev_seq.unwrap_or(self.seq)
     }
+}
+
+/// Monotonically merges an incoming `SessionComment` against an existing cached
+/// entry. Rejects stale snapshots/events (`incoming.watermark() < existing.watermark()`),
+/// preserves tombstones at equal watermarks, and ignores identical duplicates.
+pub fn merge_session_comment(
+    existing: Option<&SessionComment>,
+    incoming: SessionComment,
+) -> Option<SessionComment> {
+    if let Some(existing) = existing {
+        let incoming_wm = incoming.watermark();
+        let existing_wm = existing.watermark();
+        if incoming_wm < existing_wm {
+            return None;
+        }
+        if incoming_wm == existing_wm {
+            if existing.deleted_at.is_some() && incoming.deleted_at.is_none() {
+                return None;
+            }
+            if existing == &incoming {
+                return None;
+            }
+        }
+    }
+    Some(incoming)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2694,6 +2747,126 @@ mod org_policy_tests {
                 "defaultLocalApprovalOwnerOnly": true,
                 "orgCloudEnabled": false,
             })
+        );
+    }
+
+    #[test]
+    fn org_features_defaults_and_serde_compat() {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct Envelope {
+            features: OrgFeatures,
+        }
+
+        // Missing `features` field on older Edge responses defaults all flags to true.
+        let omitted: Envelope = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            omitted.features,
+            OrgFeatures {
+                multiplayer: true,
+                driving: true,
+                org_cloud: true,
+                org_catalog: true,
+            }
+        );
+
+        let empty: OrgFeatures = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, OrgFeatures::default());
+
+        let partial: OrgFeatures =
+            serde_json::from_value(serde_json::json!({ "driving": false })).unwrap();
+        assert_eq!(
+            partial,
+            OrgFeatures {
+                multiplayer: true,
+                driving: false,
+                org_cloud: true,
+                org_catalog: true,
+            }
+        );
+
+        let explicit = OrgFeatures {
+            multiplayer: false,
+            driving: false,
+            org_cloud: true,
+            org_catalog: false,
+        };
+        let json = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "multiplayer": false,
+                "driving": false,
+                "orgCloud": true,
+                "orgCatalog": false,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<OrgFeatures>(json).unwrap(),
+            explicit
+        );
+    }
+
+    #[test]
+    fn merge_session_comment_is_monotonic_and_tombstone_wins_ties() {
+        let base = SessionComment {
+            seq: 2,
+            rev_seq: None,
+            id: "c-2".into(),
+            chat_id: "chat-1".into(),
+            author_user_id: "u-1".into(),
+            body: "initial".into(),
+            reply_to_message_id: None,
+            mentions: vec![],
+            created_at: 100,
+            edited_at: None,
+            deleted_at: None,
+        };
+        assert_eq!(merge_session_comment(None, base.clone()), Some(base.clone()));
+        assert_eq!(merge_session_comment(Some(&base), base.clone()), None);
+
+        let edited = SessionComment {
+            rev_seq: Some(4),
+            body: "edited".into(),
+            edited_at: Some(200),
+            ..base.clone()
+        };
+        assert_eq!(
+            merge_session_comment(Some(&base), edited.clone()),
+            Some(edited.clone())
+        );
+        // Out-of-order older snapshot must not overwrite newer edit.
+        assert_eq!(merge_session_comment(Some(&edited), base.clone()), None);
+
+        let deleted = SessionComment {
+            rev_seq: Some(5),
+            body: String::new(),
+            deleted_at: Some(300),
+            ..base.clone()
+        };
+        assert_eq!(
+            merge_session_comment(Some(&edited), deleted.clone()),
+            Some(deleted.clone())
+        );
+        // Stale edit/snapshot must not resurrect deleted note.
+        assert_eq!(merge_session_comment(Some(&deleted), edited), None);
+        assert_eq!(merge_session_comment(Some(&deleted), base.clone()), None);
+
+        // Equal watermark: tombstone beats non-deleted, and non-deleted cannot overwrite tombstone.
+        let same_wm_live = SessionComment {
+            rev_seq: Some(5),
+            body: "resurrected".into(),
+            deleted_at: None,
+            ..base.clone()
+        };
+        assert_eq!(merge_session_comment(Some(&deleted), same_wm_live.clone()), None);
+        assert_eq!(
+            merge_session_comment(Some(&same_wm_live), deleted.clone()),
+            Some(deleted.clone())
+        );
+        assert_eq!(
+            merge_session_comment(Some(&deleted), deleted.clone()),
+            None
         );
     }
 

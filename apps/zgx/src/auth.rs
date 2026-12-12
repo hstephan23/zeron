@@ -1190,8 +1190,19 @@ fn pending_invitations_value(body: &Json) -> Value {
 }
 
 fn policies_value(body: &Json) -> Value {
-    let source = body.get("policies").unwrap_or(body);
-    crate::plugins::json_value(source)
+    let mut source = body.get("policies").unwrap_or(body).clone();
+    if let Some(obj) = source.as_object_mut()
+        && let Some(features) = body.get("features").filter(|v| v.is_object())
+    {
+        let normalized = json!({
+            "multiplayer": features.get("multiplayer").and_then(Json::as_bool).unwrap_or(true),
+            "driving": features.get("driving").and_then(Json::as_bool).unwrap_or(true),
+            "orgCloud": features.get("orgCloud").and_then(Json::as_bool).unwrap_or(true),
+            "orgCatalog": features.get("orgCatalog").and_then(Json::as_bool).unwrap_or(true),
+        });
+        obj.insert("features".to_string(), normalized);
+    }
+    crate::plugins::json_value(&source)
 }
 
 enum Http {
@@ -1405,9 +1416,18 @@ mod tests {
                 "defaultLocalApprovalOwnerOnly": true,
                 "orgCloudEnabled": false,
                 "orgCloudMemberMonthlyCreditCap": null
+            },
+            "features": {
+                "driving": false,
+                "orgCatalog": false
             }
         }));
         assert_eq!(policies.field("allowWholeOrgShare"), Some(&Value::Bool(true)));
         assert_eq!(policies.field("allowLocalHostDrivers"), Some(&Value::Bool(false)));
+        let features = policies.field("features").expect("features field");
+        assert_eq!(features.field("multiplayer"), Some(&Value::Bool(true)));
+        assert_eq!(features.field("driving"), Some(&Value::Bool(false)));
+        assert_eq!(features.field("orgCloud"), Some(&Value::Bool(true)));
+        assert_eq!(features.field("orgCatalog"), Some(&Value::Bool(false)));
     }
 }

@@ -42,6 +42,12 @@ export type PendingInvitation = {
 	expires_at: string?,
 	created_at: string?,
 }
+export type OrgFeatures = {
+	multiplayer: boolean,
+	driving: boolean,
+	orgCloud: boolean,
+	orgCatalog: boolean,
+}
 export type OrgPolicies = {
 	allowWholeOrgShare: boolean,
 	allowLocalHostDrivers: boolean,
@@ -49,6 +55,7 @@ export type OrgPolicies = {
 	defaultLocalApprovalOwnerOnly: boolean,
 	orgCloudEnabled: boolean,
 	orgCloudMemberMonthlyCreditCap: number?,
+	features: OrgFeatures?,
 }
 
 function M.orgs(): any

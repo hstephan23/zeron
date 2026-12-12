@@ -349,17 +349,6 @@ impl Zeron {
         Ok(resp.share)
     }
 
-    pub async fn chat_comments_feed(
-        &self,
-        chat_id: &str,
-    ) -> Result<zeron_proto::CommentsFeedSnapshot, RpcError> {
-        let value = self
-            .snapshot_rpc(methods::WATCH_CHAT_COMMENTS, json!({ "chatId": chat_id }))
-            .await?;
-        serde_json::from_value(value)
-            .map_err(|e| RpcError::Failed(format!("{}: unexpected shape: {e}", methods::WATCH_CHAT_COMMENTS)))
-    }
-
     pub async fn org_policies(&self) -> Result<Value, RpcError> {
         self.call_rpc(methods::GET_ORG_POLICIES, json!({})).await
     }

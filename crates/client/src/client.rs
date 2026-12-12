@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -50,11 +50,21 @@ pub(crate) enum Backend {
     Live(Box<LiveBackend>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShareVersionState {
+    pub(crate) max_acl_version: u64,
+    pub(crate) removed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MultiplayerState {
     pub(crate) shares: HashMap<String, zeron_proto::ShareSummary>,
+    pub(crate) share_versions: HashMap<String, ShareVersionState>,
+    pub(crate) org_id: Option<String>,
+    pub(crate) revocation_epoch: Option<u64>,
     pub(crate) shared_chats: Vec<zeron_proto::SharedChatItem>,
     pub(crate) org_policies: zeron_proto::OrgPolicies,
+    pub(crate) org_features: zeron_proto::OrgFeatures,
     pub(crate) shared_feed_state: zeron_proto::SubscriptionState,
     pub(crate) shared_feed_error: Option<String>,
 }
@@ -67,13 +77,156 @@ impl MultiplayerState {
         } else {
             zeron_proto::SubscriptionState::Loading
         };
+        let org_id = Some(credentials.org_id().trim().to_owned()).filter(|s| !s.is_empty());
         Self {
             shares: HashMap::new(),
+            share_versions: HashMap::new(),
+            org_id,
+            revocation_epoch: None,
             shared_chats: Vec::new(),
             org_policies: zeron_proto::OrgPolicies::default(),
+            org_features: zeron_proto::OrgFeatures::default(),
             shared_feed_state,
             shared_feed_error: None,
         }
+    }
+
+    pub(crate) fn reset_for_org_or_epoch(&mut self, org_id: &str, revocation_epoch: u64) -> bool {
+        let next_org = (!org_id.trim().is_empty()).then(|| org_id.trim().to_owned());
+        let org_changed = match (&self.org_id, &next_org) {
+            (Some(prev), Some(next)) => prev != next,
+            _ => false,
+        };
+        let epoch_changed = self
+            .revocation_epoch
+            .is_some_and(|prev| prev != revocation_epoch);
+        if let Some(org) = next_org {
+            self.org_id = Some(org);
+        }
+        self.revocation_epoch = Some(revocation_epoch);
+        if org_changed || epoch_changed {
+            self.shares.clear();
+            self.share_versions.clear();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_shares(&mut self) -> bool {
+        let had = !self.shares.is_empty() || !self.share_versions.is_empty();
+        self.shares.clear();
+        self.share_versions.clear();
+        self.revocation_epoch = None;
+        had
+    }
+
+    pub(crate) fn upsert_share(&mut self, share: zeron_proto::ShareSummary) -> bool {
+        if let Some(&seen) = self.share_versions.get(&share.chat_id)
+            && (share.acl_version < seen.max_acl_version
+                || (seen.removed && share.acl_version <= seen.max_acl_version))
+        {
+            return false;
+        }
+        self.share_versions.insert(
+            share.chat_id.clone(),
+            ShareVersionState {
+                max_acl_version: share.acl_version,
+                removed: false,
+            },
+        );
+        let prev = self.shares.insert(share.chat_id.clone(), share.clone());
+        prev.as_ref() != Some(&share)
+    }
+
+    pub(crate) fn remove_share(&mut self, chat_id: &str, acl_version: Option<u64>) -> bool {
+        let existing_max = self
+            .share_versions
+            .get(chat_id)
+            .map(|v| v.max_acl_version)
+            .or_else(|| self.shares.get(chat_id).map(|s| s.acl_version));
+        if let Some(version) = acl_version {
+            if existing_max.is_some_and(|max| version < max) {
+                return false;
+            }
+            self.share_versions.insert(
+                chat_id.to_owned(),
+                ShareVersionState {
+                    max_acl_version: version,
+                    removed: true,
+                },
+            );
+        } else {
+            self.share_versions.insert(
+                chat_id.to_owned(),
+                ShareVersionState {
+                    max_acl_version: existing_max.unwrap_or(0),
+                    removed: true,
+                },
+            );
+        }
+        self.shares.remove(chat_id).is_some()
+    }
+
+    pub(crate) fn replace_shares(&mut self, shares: Vec<zeron_proto::ShareSummary>) -> bool {
+        let prev_shares = std::mem::take(&mut self.shares);
+        let mut seen_in_snapshot = HashSet::with_capacity(shares.len());
+        let mut next_shares = HashMap::with_capacity(shares.len());
+        for share in shares {
+            let chat_id = share.chat_id.clone();
+            seen_in_snapshot.insert(chat_id.clone());
+            match self.share_versions.get(&chat_id).copied() {
+                Some(seen) if seen.removed && share.acl_version <= seen.max_acl_version => {
+                    continue;
+                }
+                Some(seen) if !seen.removed && share.acl_version < seen.max_acl_version => {
+                    if let Some(existing) = prev_shares
+                        .get(&chat_id)
+                        .filter(|e| e.acl_version >= share.acl_version)
+                    {
+                        next_shares.insert(chat_id, existing.clone());
+                        continue;
+                    }
+                    self.share_versions.insert(
+                        chat_id.clone(),
+                        ShareVersionState {
+                            max_acl_version: share.acl_version,
+                            removed: false,
+                        },
+                    );
+                    next_shares.insert(chat_id, share);
+                }
+                _ => {
+                    self.share_versions.insert(
+                        chat_id.clone(),
+                        ShareVersionState {
+                            max_acl_version: share.acl_version,
+                            removed: false,
+                        },
+                    );
+                    next_shares.insert(chat_id, share);
+                }
+            }
+        }
+        for (chat_id, existing) in &prev_shares {
+            if !seen_in_snapshot.contains(chat_id) {
+                let max_acl_version = self
+                    .share_versions
+                    .get(chat_id)
+                    .map_or(existing.acl_version, |v| {
+                        v.max_acl_version.max(existing.acl_version)
+                    });
+                self.share_versions.insert(
+                    chat_id.clone(),
+                    ShareVersionState {
+                        max_acl_version,
+                        removed: true,
+                    },
+                );
+            }
+        }
+        let changed = prev_shares != next_shares;
+        self.shares = next_shares;
+        changed
     }
 
     pub(crate) fn rebuild_items(&mut self, user_id: &str, workspace: &WorkspaceSnapshot) {
@@ -274,18 +427,29 @@ impl ClientInner {
     pub(crate) fn handle_org_event(self: &Arc<Self>, event: zeron_sync::OrgRoomEvent) {
         use zeron_proto::SubscriptionState;
         use zeron_sync::OrgRoomEvent;
+        // Read live.org before acquiring self.multiplayer to match sync_org_from_client lock order.
+        let removed_acl_version = match &event {
+            OrgRoomEvent::ShareRemove { chat_id } => self
+                .live()
+                .and_then(|live| live.org_removed_share_version(chat_id)),
+            _ => None,
+        };
         let mut changed = false;
         {
             let mut mp = write(&self.multiplayer);
             match event {
                 OrgRoomEvent::Hello {
-                    policies, shares, ..
+                    org_id,
+                    policies,
+                    features,
+                    shares,
+                    revocation_epoch,
+                    ..
                 } => {
-                    mp.shares.clear();
-                    for share in shares {
-                        mp.shares.insert(share.chat_id.clone(), share);
-                    }
+                    mp.reset_for_org_or_epoch(&org_id, revocation_epoch);
+                    mp.replace_shares(shares);
                     mp.org_policies = policies;
+                    mp.org_features = features;
                     mp.shared_feed_state = SubscriptionState::Ready;
                     mp.shared_feed_error = None;
                     changed = true;
@@ -297,20 +461,16 @@ impl ClientInner {
                     }
                 }
                 OrgRoomEvent::ShareUpsert(share) => {
-                    let prev = mp.shares.insert(share.chat_id.clone(), share.clone());
-                    if prev.as_ref() != Some(&share) {
-                        changed = true;
-                    }
+                    changed = mp.upsert_share(share);
                 }
                 OrgRoomEvent::ShareRemove { chat_id } => {
-                    if mp.shares.remove(&chat_id).is_some() {
-                        changed = true;
-                    }
+                    changed = mp.remove_share(&chat_id, removed_acl_version);
                 }
                 OrgRoomEvent::MemberRevoked { user_id, .. } => {
                     let self_uid = self.credentials.user_id();
                     if user_id == self_uid || user_id.is_empty() {
-                        mp.shares.clear();
+                        mp.clear_shares();
+                        mp.org_features = zeron_proto::OrgFeatures::default();
                         mp.shared_feed_state = SubscriptionState::Failed;
                         mp.shared_feed_error = Some("membership_revoked".into());
                         changed = true;
@@ -325,16 +485,18 @@ impl ClientInner {
                     }
                 }
                 OrgRoomEvent::AuthRejected => {
-                    mp.shares.clear();
+                    mp.clear_shares();
+                    mp.org_features = zeron_proto::OrgFeatures::default();
                     mp.shared_feed_state = SubscriptionState::Failed;
                     mp.shared_feed_error = Some("auth_rejected".into());
                     changed = true;
                 }
                 OrgRoomEvent::StateChanged { state, error } => {
                     let cleared = if state == SubscriptionState::Failed {
-                        let had = !mp.shares.is_empty();
-                        mp.shares.clear();
-                        had
+                        let had = mp.clear_shares();
+                        let reset_features = mp.org_features != zeron_proto::OrgFeatures::default();
+                        mp.org_features = zeron_proto::OrgFeatures::default();
+                        had || reset_features
                     } else {
                         false
                     };
@@ -365,17 +527,24 @@ impl ClientInner {
 
     pub(crate) fn sync_org_from_client(self: &Arc<Self>, org: &zeron_sync::OrgClient) {
         let (state, error) = org.state();
+        let org_id = org.org_id();
+        let epoch = org.revocation_epoch();
         let shares = if state == zeron_proto::SubscriptionState::Failed {
             Vec::new()
         } else {
             org.shares()
         };
         let policies = org.policies();
+        let features = org.features();
         {
             let mut mp = write(&self.multiplayer);
-            mp.shares.clear();
-            for share in shares {
-                mp.shares.insert(share.chat_id.clone(), share);
+            mp.reset_for_org_or_epoch(&org_id, epoch);
+            if state == zeron_proto::SubscriptionState::Failed {
+                mp.clear_shares();
+                mp.org_features = zeron_proto::OrgFeatures::default();
+            } else {
+                mp.replace_shares(shares);
+                mp.org_features = features;
             }
             mp.org_policies = policies;
             mp.shared_feed_state = state;
@@ -1141,6 +1310,10 @@ impl Client {
 
     pub fn org_policies(&self) -> zeron_proto::OrgPolicies {
         read(&self.inner.multiplayer).org_policies.clone()
+    }
+
+    pub fn org_features(&self) -> zeron_proto::OrgFeatures {
+        read(&self.inner.multiplayer).org_features.clone()
     }
 
     pub async fn fork_chat(
@@ -2440,6 +2613,7 @@ mod tests {
         let policies = client.org_policies();
         assert!(policies.org_cloud_enabled);
         assert!(policies.allow_whole_org_share);
+        assert_eq!(client.org_features(), zeron_proto::OrgFeatures::default());
 
         let shared = client.shared_chats();
         assert_eq!(shared.len(), 2);
@@ -2584,5 +2758,75 @@ mod tests {
             .send(SendRequest::text("Also check token leeway."))
             .unwrap();
         assert!(matches!(send_outcome, SendOutcome::Started { .. }));
+    }
+
+    fn make_test_share(chat_id: &str, acl_version: u64, frozen: bool) -> zeron_proto::ShareSummary {
+        zeron_proto::ShareSummary {
+            chat_id: chat_id.into(),
+            root_chat_id: chat_id.into(),
+            org_id: "org-1".into(),
+            owner_user_id: "owner-1".into(),
+            host_device_id: "dev-1".into(),
+            host_kind: zeron_proto::SessionHostKind::Local,
+            space_id: None,
+            repo_id: None,
+            github_repo: None,
+            branch: None,
+            title: format!("Share {chat_id} v{acl_version}"),
+            org_role: zeron_proto::OrgShareRole::Viewer,
+            local_terminal_opt_in: false,
+            local_write_opt_in: false,
+            owner_only_approvals: false,
+            frozen,
+            acl_version,
+            updated_at: 200,
+            role: zeron_proto::ShareRole::Viewer,
+            members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn multiplayer_state_blocks_stale_share_rollback_and_resurrection_until_org_or_epoch_reset() {
+        let creds = Credentials::Dev {
+            user_id: "user-1".into(),
+            org_id: "org-1".into(),
+        };
+        let mut mp = MultiplayerState::new(&creds);
+
+        // Frozen share at acl_version = 4 must not roll back to v3 unfrozen.
+        assert!(mp.upsert_share(make_test_share("c1", 4, true)));
+        assert!(!mp.upsert_share(make_test_share("c1", 3, false)));
+        assert!(mp.shares["c1"].frozen);
+        assert_eq!(mp.shares["c1"].acl_version, 4);
+
+        // Snapshot replacement at lower acl_version keeps newer cached share.
+        assert!(!mp.replace_shares(vec![make_test_share("c1", 2, false)]));
+        assert!(mp.shares["c1"].frozen);
+        assert_eq!(mp.shares["c1"].acl_version, 4);
+
+        // Versioned removal tombstones c1 at v5 so delayed v4/v5 shares cannot resurrect it.
+        assert!(mp.remove_share("c1", Some(5)));
+        assert!(!mp.shares.contains_key("c1"));
+        assert!(!mp.upsert_share(make_test_share("c1", 5, false)));
+        assert!(!mp.replace_shares(vec![make_test_share("c1", 4, false)]));
+        assert!(!mp.shares.contains_key("c1"));
+
+        // Strictly newer version (v6) restores the share; stale v5 removal is ignored.
+        assert!(mp.upsert_share(make_test_share("c1", 6, false)));
+        assert_eq!(mp.shares["c1"].acl_version, 6);
+        assert!(!mp.remove_share("c1", Some(5)));
+        assert!(mp.shares.contains_key("c1"));
+
+        // Epoch reset clears tombstones so v1 in the new epoch is accepted.
+        assert!(mp.remove_share("c1", Some(7)));
+        assert!(!mp.reset_for_org_or_epoch("org-1", 0));
+        assert!(!mp.upsert_share(make_test_share("c1", 7, false)));
+        assert!(mp.reset_for_org_or_epoch("org-1", 1));
+        assert!(mp.upsert_share(make_test_share("c1", 1, false)));
+
+        // Org switch also clears tombstones.
+        assert!(mp.remove_share("c1", Some(9)));
+        assert!(mp.reset_for_org_or_epoch("org-2", 1));
+        assert!(mp.upsert_share(make_test_share("c1", 1, false)));
     }
 }

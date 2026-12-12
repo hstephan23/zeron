@@ -9,8 +9,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zeron_proto::{
-    OrgCatalogItem, OrgCatalogKind, OrgNotification, OrgPolicies, OrgSigningKey, ShareSummary,
-    SubscriptionState,
+    OrgCatalogItem, OrgCatalogKind, OrgFeatures, OrgNotification, OrgPolicies, OrgSigningKey,
+    ShareSummary, SubscriptionState,
 };
 
 use crate::types::{StaticUrl, SyncError, UrlProvider};
@@ -38,6 +38,7 @@ pub enum OrgRoomEvent {
     Hello {
         org_id: String,
         policies: OrgPolicies,
+        features: OrgFeatures,
         shares: Vec<ShareSummary>,
         revocation_epoch: u64,
         unread_notifications: Vec<OrgNotification>,
@@ -73,6 +74,8 @@ enum OrgServerMsg {
         #[serde(default)]
         policies: OrgPolicies,
         #[serde(default)]
+        features: Option<OrgFeatures>,
+        #[serde(default)]
         shares: Vec<ShareSummary>,
         #[serde(default, rename = "revocationEpoch")]
         revocation_epoch: u64,
@@ -92,6 +95,14 @@ enum OrgServerMsg {
     ShareRemove {
         #[serde(rename = "chatId")]
         chat_id: String,
+        #[serde(default, rename = "aclVersion")]
+        acl_version: Option<u64>,
+    },
+    ShareRemoved {
+        #[serde(rename = "chatId")]
+        chat_id: String,
+        #[serde(default, rename = "aclVersion")]
+        acl_version: Option<u64>,
     },
     Notification {
         notification: OrgNotification,
@@ -125,7 +136,10 @@ enum OrgServerMsg {
 struct Shared {
     org_id: String,
     shares: HashMap<String, ShareSummary>,
+    share_versions: HashMap<String, (u64, bool)>,
+    removed_share_versions: HashMap<String, u64>,
     policies: OrgPolicies,
+    features: OrgFeatures,
     revocation_epoch: u64,
     signing_keys: HashMap<String, OrgSigningKey>,
     catalog_items: HashMap<(OrgCatalogKind, String, String), OrgCatalogItem>,
@@ -262,6 +276,14 @@ impl OrgClient {
 
     pub fn policies(&self) -> OrgPolicies {
         lock(&self.shared).policies.clone()
+    }
+
+    pub fn features(&self) -> OrgFeatures {
+        lock(&self.shared).features.clone()
+    }
+
+    pub fn removed_share_version(&self, chat_id: &str) -> Option<u64> {
+        lock(&self.shared).removed_share_versions.get(chat_id).copied()
     }
 
     pub fn revocation_epoch(&self) -> u64 {
@@ -630,20 +652,28 @@ impl Actor {
             OrgServerMsg::Hello {
                 org_id,
                 policies,
+                features,
                 shares,
                 revocation_epoch,
                 unread_notifications,
                 signing_keys,
                 catalog_items,
             } => {
+                let features = features.unwrap_or_default();
                 let state_changed = {
                     let mut shared = lock(&self.shared);
                     shared.org_id = org_id.clone();
                     shared.policies = policies.clone();
+                    shared.features = features.clone();
                     shared.revocation_epoch = revocation_epoch;
                     shared.revoked = false;
                     shared.shares.clear();
+                    shared.share_versions.clear();
+                    shared.removed_share_versions.clear();
                     for share in &shares {
+                        shared
+                            .share_versions
+                            .insert(share.chat_id.clone(), (share.acl_version, false));
                         shared.shares.insert(share.chat_id.clone(), share.clone());
                     }
                     shared.signing_keys.clear();
@@ -667,6 +697,7 @@ impl Actor {
                 let _ = self.events.send(OrgRoomEvent::Hello {
                     org_id,
                     policies,
+                    features,
                     shares,
                     revocation_epoch,
                     unread_notifications,
@@ -689,14 +720,66 @@ impl Actor {
                 let _ = self.events.send(OrgRoomEvent::PolicyUpdate(policies));
             }
             OrgServerMsg::ShareUpsert { share } => {
-                lock(&self.shared)
-                    .shares
-                    .insert(share.chat_id.clone(), share.clone());
-                let _ = self.events.send(OrgRoomEvent::ShareUpsert(share));
+                let accepted = {
+                    let mut shared = lock(&self.shared);
+                    let stale = shared
+                        .share_versions
+                        .get(&share.chat_id)
+                        .is_some_and(|&(max_v, removed)| {
+                            share.acl_version < max_v || (removed && share.acl_version <= max_v)
+                        });
+                    if stale {
+                        false
+                    } else {
+                        shared
+                            .share_versions
+                            .insert(share.chat_id.clone(), (share.acl_version, false));
+                        shared.shares.insert(share.chat_id.clone(), share.clone());
+                        true
+                    }
+                };
+                if accepted {
+                    let _ = self.events.send(OrgRoomEvent::ShareUpsert(share));
+                }
             }
-            OrgServerMsg::ShareRemove { chat_id } => {
-                lock(&self.shared).shares.remove(&chat_id);
-                let _ = self.events.send(OrgRoomEvent::ShareRemove { chat_id });
+            OrgServerMsg::ShareRemove {
+                chat_id,
+                acl_version,
+            }
+            | OrgServerMsg::ShareRemoved {
+                chat_id,
+                acl_version,
+            } => {
+                let accepted = {
+                    let mut shared = lock(&self.shared);
+                    let existing_v = shared
+                        .share_versions
+                        .get(&chat_id)
+                        .map(|(v, _)| *v)
+                        .or_else(|| shared.shares.get(&chat_id).map(|s| s.acl_version));
+                    match acl_version {
+                        Some(v) if existing_v.is_some_and(|cur| v < cur) => false,
+                        Some(v) => {
+                            shared.share_versions.insert(chat_id.clone(), (v, true));
+                            shared
+                                .removed_share_versions
+                                .entry(chat_id.clone())
+                                .and_modify(|cur| *cur = (*cur).max(v))
+                                .or_insert(v);
+                            shared.shares.remove(&chat_id);
+                            true
+                        }
+                        None => {
+                            let v = existing_v.unwrap_or(0);
+                            shared.share_versions.insert(chat_id.clone(), (v, true));
+                            shared.shares.remove(&chat_id);
+                            true
+                        }
+                    }
+                };
+                if accepted {
+                    let _ = self.events.send(OrgRoomEvent::ShareRemove { chat_id });
+                }
             }
             OrgServerMsg::Notification { notification } => {
                 let _ = self.events.send(OrgRoomEvent::Notification(notification));
@@ -1000,6 +1083,102 @@ mod tests {
         assert_eq!(shares[0].role, ShareRole::Driver);
         assert_eq!(shares[0].acl_version, 2);
         assert!(client.share("chat-2").is_none());
+        assert_eq!(client.features(), OrgFeatures::default());
+
+        client.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn org_client_parses_hello_features_and_versioned_share_removed_tombstone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut share = sample_share("chat-1", 100, ShareRole::Driver);
+            share.acl_version = 2;
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&serde_json::json!({
+                    "type": "hello",
+                    "orgId": "org-1",
+                    "features": {
+                        "multiplayer": true,
+                        "driving": false,
+                        "orgCloud": true,
+                        "orgCatalog": false
+                    },
+                    "shares": [share]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&serde_json::json!({
+                    "type": "share_removed",
+                    "chatId": "chat-1",
+                    "aclVersion": 3
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            // Stale upsert at version 2 must not resurrect the share removed at version 3.
+            let mut stale = sample_share("chat-1", 150, ShareRole::Driver);
+            stale.acl_version = 2;
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&serde_json::json!({
+                    "type": "share_upsert",
+                    "share": stale
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            // Re-share at version 4 is accepted.
+            let mut reshared = sample_share("chat-1", 250, ShareRole::Viewer);
+            reshared.acl_version = 4;
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&serde_json::json!({
+                    "type": "share_upsert",
+                    "share": reshared
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let _ = ws.next().await;
+        });
+
+        let client = OrgClient::connect(&format!("ws://{addr}/org/org-1/ws?device=d1"))
+            .await
+            .unwrap();
+        let mut events = client.events();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.share("chat-1").is_none_or(|s| s.acl_version < 4) {
+                let _ = events.recv().await;
+            }
+        })
+        .await
+        .expect("org client converged to v4 share");
+
+        assert_eq!(
+            client.features(),
+            OrgFeatures {
+                multiplayer: true,
+                driving: false,
+                org_cloud: true,
+                org_catalog: false,
+            }
+        );
+        assert_eq!(client.removed_share_version("chat-1"), Some(3));
+        assert_eq!(client.share("chat-1").unwrap().acl_version, 4);
 
         client.shutdown().await;
         server.await.unwrap();

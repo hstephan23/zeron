@@ -319,6 +319,25 @@ impl From<zeron_proto::OrgPolicies> for OrgPolicies {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OrgFeatures {
+    pub multiplayer: bool,
+    pub driving: bool,
+    pub org_cloud: bool,
+    pub org_catalog: bool,
+}
+
+impl From<zeron_proto::OrgFeatures> for OrgFeatures {
+    fn from(f: zeron_proto::OrgFeatures) -> Self {
+        Self {
+            multiplayer: f.multiplayer,
+            driving: f.driving,
+            org_cloud: f.org_cloud,
+            org_catalog: f.org_catalog,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ForkTarget {
     LocalSpace {
@@ -405,6 +424,10 @@ impl CoreClient {
 
     pub fn org_policies(&self) -> OrgPolicies {
         self.client.org_policies().into()
+    }
+
+    pub fn org_features(&self) -> OrgFeatures {
+        self.client.org_features().into()
     }
 
     pub async fn fork_chat(
@@ -662,6 +685,15 @@ mod tests {
         let policies = client.org_policies();
         assert!(policies.org_cloud_enabled);
         assert!(policies.allow_whole_org_share);
+        assert_eq!(
+            client.org_features(),
+            OrgFeatures {
+                multiplayer: true,
+                driving: true,
+                org_cloud: true,
+                org_catalog: true,
+            }
+        );
 
         let shared = client.shared_chats();
         assert_eq!(shared.len(), 2);

@@ -34,6 +34,28 @@ export type Invitation = { id: string, email: string, state: string?, expires_at
 export type Org = { organization_id: string, name: string, role: string? }
 export type PendingInvitation = api.PendingInvitation
 export type OrgPolicies = api.OrgPolicies
+export type OrgFeatures = api.OrgFeatures
+
+local function default_features(): OrgFeatures
+	return {
+		multiplayer = true,
+		driving = true,
+		orgCloud = true,
+		orgCatalog = true,
+	}
+end
+
+local function normalize_features(raw: any): OrgFeatures
+	if type(raw) ~= "table" then
+		return default_features()
+	end
+	return {
+		multiplayer = if raw.multiplayer ~= nil then raw.multiplayer == true else true,
+		driving = if raw.driving ~= nil then raw.driving == true else true,
+		orgCloud = if raw.orgCloud ~= nil then raw.orgCloud == true else true,
+		orgCatalog = if raw.orgCatalog ~= nil then raw.orgCatalog == true else true,
+	}
+end
 
 M.me = ui.state("settings_me", nil :: Me?)
 M.card = ui.state("settings_card", nil :: api.Card?)
@@ -44,7 +66,24 @@ M.members = ui.state("settings_members", {} :: { Member })
 M.invitations = ui.state("settings_invitations", {} :: { Invitation })
 M.pending_invitations = ui.state("settings_pending_invitations", {} :: { PendingInvitation })
 M.policies = ui.state("settings_org_policies", nil :: OrgPolicies?)
+M.features = ui.state("settings_org_features", default_features() :: OrgFeatures)
 M.status = ui.state("settings_status", {} :: { [string]: string })
+
+ui.effect(function()
+	local p: any = M.policies:get()
+	if type(p) == "table" and type(p.features) == "table" then
+		local next_f = normalize_features(p.features)
+		local cur = M.features:peek()
+		if
+			cur.multiplayer ~= next_f.multiplayer
+			or cur.driving ~= next_f.driving
+			or cur.orgCloud ~= next_f.orgCloud
+			or cur.orgCatalog ~= next_f.orgCatalog
+		then
+			M.features:set(next_f)
+		end
+	end
+end)
 local photo_cache = ui.persist("account_photo", { user = "", avatar = "" })
 
 local function set_status(what: string, s: string)
@@ -272,6 +311,7 @@ function M.load_policies(target_org_id: string?)
 	end
 	if not id then
 		M.policies:set(nil)
+		M.features:set(default_features())
 		set_status("policies", "ready")
 		return
 	end
@@ -282,6 +322,7 @@ function M.load_policies(target_org_id: string?)
 	api.org_policies(id):after(function(p: any)
 		if current() then
 			M.policies:set(p)
+			M.features:set(normalize_features(if type(p) == "table" then p.features else nil))
 			set_status("policies", "ready")
 		end
 	end, function()
@@ -640,6 +681,7 @@ local function clear_org_scope()
 		M.members:set({})
 		M.invitations:set({})
 		M.policies:set(nil)
+		M.features:set(default_features())
 		set_status("members", "loading")
 		set_status("invitations", "loading")
 		set_status("policies", "loading")
@@ -731,6 +773,9 @@ function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?,
 			return
 		end
 		M.policies:set(updated)
+		if type(updated) == "table" and type(updated.features) == "table" then
+			M.features:set(normalize_features(updated.features))
+		end
 		if done then
 			done(true)
 		end
@@ -877,6 +922,7 @@ function M.forget()
 		M.invitations:set({})
 		M.pending_invitations:set({})
 		M.policies:set(nil)
+		M.features:set(default_features())
 		M.status:set({})
 		photo_cache:set({ user = "", avatar = "" })
 	end)

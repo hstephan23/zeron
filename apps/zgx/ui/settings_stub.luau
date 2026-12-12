@@ -113,6 +113,12 @@ local policies = {
 	orgCloudEnabled = false,
 	orgCloudMemberMonthlyCreditCap = nil,
 }
+local features = {
+	multiplayer = true,
+	driving = true,
+	orgCloud = true,
+	orgCatalog = true,
+}
 local pending_invitations: { any } = {}
 local engine: { [string]: any } = {
 	GetCommitCredit = { enabled = false, cloud = false },
@@ -551,7 +557,9 @@ apis.decline_invitation = function(id: string): any
 end
 apis.org_policies = function(id: string): any
 	log(`account.org_policies:{id}`)
-	return settled(table.clone(policies))
+	local out = table.clone(policies) :: any
+	out.features = table.clone(features)
+	return settled(out)
 end
 apis.update_org_policies = function(id: string, patch: { [string]: any }, clear: { string }?): any
 	log(`account.update_org_policies:{id}`)
@@ -826,6 +834,28 @@ ui.command {
 	title = "Not an admin",
 	run = function()
 		role:set("member")
+	end,
+}
+ui.command {
+	id = "settings_stub.disable_all_features",
+	title = "Disable org rollout features in stub",
+	run = function()
+		features.multiplayer = false
+		features.driving = false
+		features.orgCloud = false
+		features.orgCatalog = false
+		require("@app/screens/settings/store").load_policies()
+	end,
+}
+ui.command {
+	id = "settings_stub.enable_all_features",
+	title = "Enable org rollout features in stub",
+	run = function()
+		features.multiplayer = true
+		features.driving = true
+		features.orgCloud = true
+		features.orgCatalog = true
+		require("@app/screens/settings/store").load_policies()
 	end,
 }
 

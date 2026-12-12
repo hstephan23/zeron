@@ -834,7 +834,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             ownerName: shared?.ownerName
         )
         presenceBar.isHidden = !c.isSharedSession || activeMembers.isEmpty
-        readOnlyBanner.configure(frozen: c.isFrozen, readOnly: c.isReadOnly)
+        readOnlyBanner.configure(frozen: c.isFrozen, readOnly: c.isReadOnly, canFork: app.orgFeatures.driving)
         topChrome.isHidden = presenceBar.isHidden && readOnlyBanner.isHidden
         if c.isSharedSession { enterSharedPresenceIfNeeded() }
         if c.isSharedSession != old.isSharedSession || c.commentsCount != old.commentsCount {
@@ -937,8 +937,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         let sharedOnly = shown.isSharedSession && app.row(chatId) == nil
         var companions: [UIMenuElement] = [
             UIAction(title: "Team Notes", image: UIImage(systemName: "note.text")) { [weak self] _ in self?.openTeamNotes() },
-            UIAction(title: "Fork Session…", image: UIImage(systemName: "square.on.square")) { [weak self] _ in self?.presentForkSheet() },
         ]
+        if app.orgFeatures.driving {
+            companions.append(UIAction(title: "Fork Session…", image: UIImage(systemName: "square.on.square")) { [weak self] _ in self?.presentForkSheet() })
+        }
         if !locked && !sharedOnly {
             companions.append(UIAction(title: "New Side Chat", image: UIImage(systemName: "bubble.left.and.text.bubble.right")) { [weak self] _ in
                 guard let self, let root = isSide ? self.parentId : self.chatId, let id = self.app.createSideChat(parentId: root) else { return }
