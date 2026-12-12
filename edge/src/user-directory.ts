@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { CARD_SCENES, HOLOS, cardFirstName, deriveCard, type CardFace, type Holo } from "./card";
 import { forgetCard } from "./card-cache";
+import { pluginKeyFingerprint } from "./cloud/crypto";
 import { EARNED_BADGES, V3_BETA, earnsV3Beta, isEarnedBadge } from "./earned-badges";
 import type { Env } from "./env";
 import { CloudflareInternalDurableObjectError, TransientDurableObjectError } from "./errors";
@@ -189,12 +190,7 @@ export interface PluginKeyRow {
   readonly revokedAt: number | null;
 }
 
-export const pluginKeyFingerprint = async (key: string): Promise<string> => {
-  const raw = Uint8Array.from(atob(key.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", raw)).subarray(0, 16);
-  const hex = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return hex.match(/.{4}/g)!.join(" ");
-};
+export { pluginKeyFingerprint };
 
 export type ImageReservation = "ok" | "too_many" | "too_large" | "rate_limited" | "deleted_user";
 

@@ -1904,6 +1904,112 @@
         "cap_field_placeholder": "例如 500（留空则清除）"
       }
     },
+    "org_catalog": {
+      "title": "组织目录",
+      "description": "组织的受信任签名密钥，以及共享的插件、模板、主题和 MCP 服务器。",
+      "description_named": "{org} 的受信任签名密钥，以及共享的插件、模板、主题和 MCP 服务器。",
+      "terms": "组织目录 签名密钥 插件 模板 主题 mcp 已验证 推荐 org catalog signing keys",
+      "no_org": "未选择组织",
+      "no_org_body": "登录并加入组织以管理或从组织目录安装内容。",
+      "kinds": {
+        "plugin": "插件",
+        "template": "模板",
+        "theme": "主题",
+        "mcp": "MCP"
+      },
+      "tabs": {
+        "all": "全部",
+        "plugin": "插件",
+        "template": "模板",
+        "theme": "主题",
+        "mcp": "MCP"
+      },
+      "badges": {
+        "org_verified": "组织已验证",
+        "recommended": "推荐",
+        "auto_load_cloud": "云端自动加载",
+        "key_revoked": "密钥已撤销"
+      },
+      "keys": {
+        "title": "受信任的签名密钥",
+        "description": "用于验证目录软件包的组织受信任 Ed25519 签名密钥。",
+        "terms": "签名密钥 指纹 撤销 信任 signing keys",
+        "add_label": "添加此设备的密钥",
+        "add_description": "将此设备的签名密钥注册到组织的信任列表中。需要二次验证。",
+        "label_input": "密钥标签",
+        "label_placeholder": "例如 构建服务器或爱丽丝的笔记本电脑",
+        "add_button": "添加此设备的密钥",
+        "step_up_waiting": "请在浏览器中完成验证以添加此密钥…",
+        "active_badge": "有效",
+        "revoked_badge": "已撤销",
+        "added_detail": "{fp} · 由 {who} 于 {date} 添加",
+        "revoked_detail": "{fp} · 由 {who} 添加 · 已于 {date} 撤销",
+        "revoke": "撤销",
+        "revoke_title": "撤销此签名密钥？",
+        "revoke_body": "使用此密钥签名的项目将失去组织已验证状态，且无法再从目录安装。",
+        "added_toast": "已添加签名密钥",
+        "add_failed": "无法添加签名密钥",
+        "revoked_toast": "已撤销签名密钥",
+        "revoke_failed": "无法撤销签名密钥",
+        "load_failed": "无法加载签名密钥",
+        "empty_title": "暂无受信任的签名密钥",
+        "empty_body": "组织管理员可以添加设备签名密钥以开始验证目录软件包。"
+      },
+      "catalog": {
+        "title": "组织目录",
+        "description": "你的组织共享的已验证插件、模板、主题和 MCP 服务器。",
+        "terms": "目录 安装 插件 模板 主题 mcp catalog",
+        "refresh": "刷新组织目录",
+        "filter_label": "按类型筛选目录",
+        "byline": "{kind} · {id} · 由 {signer} 签名",
+        "no_description": "无描述。",
+        "install": "安装",
+        "delete_named": "删除 {name}",
+        "delete_title": "删除 {name}？",
+        "delete_body": "此操作会从组织目录中移除该项目。",
+        "load_failed": "无法加载组织目录",
+        "empty_title": "此目录视图中没有项目",
+        "empty_body": "组织管理员发布的项目会显示在这里。"
+      },
+      "mcp_callout": {
+        "title": "请在“设置 → MCP”中批准 {name}",
+        "body": "MCP 服务器在运行前需要你的明确批准。请打开“设置 → MCP”的请求列表以审核请求 {request_id}。",
+        "open_mcp": "打开设置 → MCP"
+      },
+      "publish": {
+        "title": "发布到目录",
+        "description": "将已签名的软件包文件或本地已安装项目发布到组织目录。",
+        "terms": "发布 上传 插件 模板 主题 mcp publish",
+        "kind_label": "项目类型",
+        "choose_file": "选择软件包文件…",
+        "choose_file_title": "选择目录软件包",
+        "package_filter": "Zeron 软件包",
+        "id_label": "项目 ID",
+        "id_placeholder": "例如 focus-timer",
+        "version_label": "版本",
+        "name_label": "名称",
+        "name_placeholder": "显示名称",
+        "description_label": "描述",
+        "description_placeholder": "此项目的功能说明",
+        "recommended_label": "推荐",
+        "auto_load_label": "在组织云中自动加载",
+        "submit": "发布",
+        "published_toast": "已发布 {name}",
+        "failed_toast": "无法发布项目"
+      },
+      "toast": {
+        "installed": "已安装 {name}",
+        "installed_theme": "已安装主题 {name}",
+        "consent_plugin": "请在授权窗口中查看 {name} 的权限",
+        "consent_template": "请在模板授权窗口中查看 {name}",
+        "mcp_pending": "请在“设置 → MCP”中审核 {name}",
+        "mcp_pending_body": "在运行前请先批准或拒绝该待处理 MCP 请求。",
+        "install_failed": "无法安装 {name}",
+        "update_failed": "无法更新 {name}",
+        "deleted": "已删除 {name}",
+        "delete_failed": "无法删除 {name}"
+      }
+    },
     "about": {
       "title": "关于与更新",
       "terms": "关于 版本 构建 更新 升级 发布 about version build updates upgrade release",
@@ -3864,6 +3970,23 @@
         "stale": "组织已切换，请重试。",
         "outdated": "请更新 Zeron Engine 后再使用此组织云功能。"
       }
+    },
+    "org_catalog": {
+      "errors": {
+        "step_up_required": "需要二次身份验证。",
+        "tampered_signature": "签名验证失败，此软件包可能已被篡改。",
+        "revoked_signing_key": "此项目的签名密钥已被组织管理员撤销。",
+        "untrusted_signing_key": "此软件包未使用受信任的组织密钥签名。",
+        "sha256_mismatch": "下载的软件包校验和不匹配。",
+        "key_revoked": "此密钥已被撤销，无法重新添加。",
+        "key_exists": "此签名密钥已注册到该组织。",
+        "unknown_key": "找不到该签名密钥。",
+        "not_found": "找不到该目录项目。",
+        "invalid": "请检查项目信息后重试。",
+        "too_large": "软件包超过最大大小限制。",
+        "timed_out": "验证超时，请重试。",
+        "cancelled": "已取消验证。"
+      }
     }
   },
   "plugins": {
@@ -4034,6 +4157,8 @@
         "zeron": "由 Zeron 制作",
         "you": "由你制作",
         "verified": "由 @{username} 制作",
+        "org_verified": "组织已验证",
+        "org_labeled": "由 {label} 提供",
         "unknown": "作者未知"
       },
       "about": {
@@ -4135,6 +4260,7 @@
       "setup_body": "选择工作空间后，你的插件会立即加载。"
     },
     "consent": {
+      "org_verified": "组织已验证",
       "made_by_you": "由你制作",
       "made_by": "由 @{username} 制作",
       "unknown_author": "作者未知",
@@ -4311,10 +4437,12 @@
       "couldnt_update": "无法更新 {name}"
     },
     "consent": {
+      "org_verified": "组织已验证",
       "made_by_you": "由你制作",
       "made_by": "由 @{username} 制作",
       "unknown_author": "作者未知",
       "whom_verified": "@{username}",
+      "whom_org": "你的组织",
       "whom_you": "你自己",
       "whom_unknown": "发送者",
       "checking": "正在检查模板…",

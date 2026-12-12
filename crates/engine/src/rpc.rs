@@ -4650,6 +4650,18 @@ impl RpcService for EngineRpc {
                 .map_err(|e| RpcError::Failed(e.to_string()))?;
             return RpcReply::value(&status);
         }
+        if crate::org_catalog::handles(method) {
+            reject_peer_for_org(zeron_proto::CloudScope::Org)?;
+            return crate::org_catalog::dispatch(
+                &self.org_sync,
+                self.plugins.as_ref(),
+                self.mcp_servers.as_deref(),
+                self.repos.data_dir(),
+                method,
+                params,
+            )
+            .await;
+        }
         if crate::cloud_client::handles(method) {
             let scope = if matches!(
                 method,
@@ -12223,6 +12235,32 @@ mod m3_tests {
             (
                 methods::CLOUD_SESSION_WAKE,
                 serde_json::json!({ "chatId": "chat-org-1" }),
+            ),
+            (methods::ORG_SIGNING_KEYS_LIST, serde_json::json!({})),
+            (
+                methods::ORG_SIGNING_KEY_ADD,
+                serde_json::json!({ "label": "k" }),
+            ),
+            (
+                methods::ORG_SIGNING_KEY_REVOKE,
+                serde_json::json!({ "key": "k" }),
+            ),
+            (methods::ORG_CATALOG_LIST, serde_json::json!({})),
+            (
+                methods::ORG_CATALOG_PUBLISH,
+                serde_json::json!({ "kind": "plugin", "id": "p" }),
+            ),
+            (
+                methods::ORG_CATALOG_UPDATE,
+                serde_json::json!({ "kind": "plugin", "id": "p", "version": "1.0.0", "recommended": true }),
+            ),
+            (
+                methods::ORG_CATALOG_DELETE,
+                serde_json::json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
+            ),
+            (
+                methods::ORG_CATALOG_INSTALL,
+                serde_json::json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
             ),
         ] {
             let res = zeron_rpc::with_caller(

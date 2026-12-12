@@ -24,12 +24,14 @@ local voice = require("@app/screens/settings/voice")
 local appshots = require("@app/screens/settings/appshots")
 local members = require("@app/screens/settings/members")
 local organization = require("@app/screens/settings/organization")
+local org_catalog_page = require("@app/screens/settings/org_catalog")
 local about = require("@app/screens/settings/about")
 local cloud_page = require("@app/screens/settings/cloud")
 local billing_page = require("@app/screens/settings/billing")
 local cloud = require("@account/cloud")
 local org_cloud = require("@account/org_cloud")
 local org_vault = require("@account/org_vault")
+local org_catalog = require("@account/org_catalog")
 
 type Module = { ID: string, TITLE: string, view: () -> Node }
 
@@ -71,6 +73,7 @@ add(devices, "laptop", "Devices")
 add(projects_page, "folder-with-files", "Devices")
 add(organization, "shield-check", "Organization")
 add(members, "users-group-rounded", "Organization")
+add(org_catalog_page, "folder-with-files", "Organization")
 settings.add {
 	id = about.ID,
 	title = about.TITLE,
@@ -128,14 +131,17 @@ ui.effect(function()
 			if org_cloud_for:peek() ~= "" then
 				org_cloud.clear()
 				org_vault.clear()
+				org_catalog.clear()
 			end
 			org_cloud_for:set(org_id)
 			org_cloud.load()
+			org_catalog.load()
 		end
 	elseif org_cloud_for:peek() ~= "" then
 		org_cloud_for:set("")
 		org_cloud.clear()
 		org_vault.clear()
+		org_catalog.clear()
 	end
 end)
 

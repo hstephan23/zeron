@@ -900,5 +900,6 @@ ui.command {
 require("./cloud_stub")
 require("./registry_stub")
 require("./multiplayer_stub")
+require("./org_catalog_stub")
 
 return M

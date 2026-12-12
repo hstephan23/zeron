@@ -852,6 +852,26 @@ mod tests {
                 methods::LIST_CLOUD_BRANCHES,
                 json!({ "scope": "org", "repo": "acme/app" }),
             ),
+            (methods::ORG_SIGNING_KEYS_LIST, json!({})),
+            (methods::ORG_SIGNING_KEY_ADD, json!({ "label": "k" })),
+            (methods::ORG_SIGNING_KEY_REVOKE, json!({ "key": "k" })),
+            (methods::ORG_CATALOG_LIST, json!({})),
+            (
+                methods::ORG_CATALOG_PUBLISH,
+                json!({ "kind": "plugin", "id": "p" }),
+            ),
+            (
+                methods::ORG_CATALOG_UPDATE,
+                json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
+            ),
+            (
+                methods::ORG_CATALOG_DELETE,
+                json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
+            ),
+            (
+                methods::ORG_CATALOG_INSTALL,
+                json!({ "kind": "plugin", "id": "p", "version": "1.0.0" }),
+            ),
         ] {
             let err = rpc
                 .shared_peer_gate(method, params, &local_driver)

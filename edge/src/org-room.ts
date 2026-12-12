@@ -1,9 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
-import { AUTH_ORG_ADMIN_HEADER, AUTH_ORG_HEADER, AUTH_USER_HEADER, apnsConfig, type Env } from "./env";
+import { AUTH_ORG_ADMIN_HEADER, AUTH_ORG_HEADER, AUTH_USER_HEADER, RUNNER_DEVICE_HEADER, apnsConfig, type Env } from "./env";
 import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { apnsSharePayload } from "./push-notify";
 import { isOrgCloudDevice, orgCloudAccountName } from "./cloud/policy";
+import {
+  ID_RE as CATALOG_ID_RE,
+  VERSION_RE as CATALOG_VERSION_RE,
+  isOrgCatalogKind,
+  parseOrgSigningKey,
+  pluginKeyFingerprint,
+  type OrgCatalogItem,
+  type OrgCatalogKind,
+  type OrgSigningKey
+} from "./org-catalog";
 import {
   ALL_POLICY_KEYS,
   DEFAULT_ORG_POLICIES,
@@ -32,6 +42,7 @@ import {
 import { callUserDirectory, type OrgMembershipStatus } from "./user-directory";
 
 export { DEFAULT_ORG_POLICIES, orgRoomName, parseOrgPolicyPatch, type OrgPolicies } from "./org-policies";
+export type { OrgCatalogItem, OrgCatalogKind, OrgSigningKey } from "./org-catalog";
 export type {
   AclSyncPayload,
   ChatAccessDetail,
@@ -55,6 +66,15 @@ const USER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_SHARE_BODY_BYTES = 64 * 1024;
 const MAX_SHARE_MEMBERS = 500;
 const MAX_CHILD_DEPTH = 16;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+const safeDecode = (segment: string): string | undefined => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+};
 
 interface OrgSocketState {
   readonly userId: string;
@@ -101,6 +121,37 @@ interface NotificationRow {
   payload_json: string;
   created_at: number;
   read_at: number | null;
+}
+
+interface OrgSigningKeyRow {
+  key: string;
+  fingerprint: string;
+  label: string;
+  added_by: string;
+  created_at: number;
+  revoked_at: number | null;
+  revoked_by: string | null;
+}
+
+interface CatalogItemRow {
+  kind: OrgCatalogKind;
+  id: string;
+  version: string;
+  name: string;
+  description: string;
+  sha256: string;
+  r2_key: string;
+  signing_key: string;
+  signature: string;
+  payload_prefix: string;
+  recommended: number;
+  auto_load_cloud: number;
+  published_by: string;
+  published_at: number;
+  deleted_at: number | null;
+  key_fingerprint: string | null;
+  key_label: string | null;
+  key_revoked_at: number | null;
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -167,6 +218,41 @@ const toNotification = (row: NotificationRow): OrgNotification => {
     payload,
     createdAt: row.created_at,
     readAt: row.read_at
+  };
+};
+
+const toOrgSigningKey = (row: OrgSigningKeyRow): OrgSigningKey => ({
+  key: row.key,
+  fingerprint: row.fingerprint,
+  label: row.label,
+  addedBy: row.added_by,
+  createdAt: row.created_at,
+  revokedAt: row.revoked_at,
+  revokedBy: row.revoked_by
+});
+
+const toOrgCatalogItem = async (row: CatalogItemRow): Promise<OrgCatalogItem> => {
+  const keyExists = row.key_fingerprint !== null && row.key_fingerprint !== undefined;
+  const signerRevoked = row.key_revoked_at !== null && row.key_revoked_at !== undefined;
+  const signerFingerprint = row.key_fingerprint ?? (await pluginKeyFingerprint(row.signing_key));
+  return {
+    kind: row.kind,
+    id: row.id,
+    version: row.version,
+    name: row.name,
+    description: row.description,
+    sha256: row.sha256,
+    r2Key: row.r2_key,
+    signingKey: row.signing_key,
+    signerFingerprint,
+    signerLabel: row.key_label ?? "",
+    signerRevoked,
+    orgVerified: keyExists && !signerRevoked,
+    signature: row.signature,
+    recommended: row.recommended !== 0,
+    autoLoadCloud: row.auto_load_cloud !== 0,
+    publishedBy: row.published_by,
+    publishedAt: row.published_at
   };
 };
 
@@ -259,6 +345,40 @@ export class OrgRoom extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS org_notifications_recipient ON org_notifications (recipient_user_id, created_at DESC)"
     );
+    ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS org_signing_keys (
+        key TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        label TEXT NOT NULL,
+        added_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        revoked_by TEXT
+      )`
+    );
+    ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS catalog_items (
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        r2_key TEXT NOT NULL,
+        signing_key TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        payload_prefix TEXT NOT NULL,
+        recommended INTEGER NOT NULL DEFAULT 0,
+        auto_load_cloud INTEGER NOT NULL DEFAULT 0,
+        published_by TEXT NOT NULL,
+        published_at INTEGER NOT NULL,
+        deleted_at INTEGER,
+        PRIMARY KEY (kind, id, version)
+      )`
+    );
+    ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS catalog_items_active ON catalog_items (deleted_at, kind, published_at)"
+    );
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -320,6 +440,70 @@ export class OrgRoom extends DurableObject<Env> {
       )
       .toArray() as unknown as NotificationRow[];
     return rows.reverse().map(toNotification);
+  }
+
+  private listSigningKeys(): OrgSigningKey[] {
+    const rows = this.ctx.storage.sql
+      .exec("SELECT * FROM org_signing_keys ORDER BY created_at ASC, key ASC")
+      .toArray() as unknown as OrgSigningKeyRow[];
+    return rows.map(toOrgSigningKey);
+  }
+
+  private async listCatalogItems(options: { kind?: OrgCatalogKind; autoLoadCloud?: boolean } = {}): Promise<OrgCatalogItem[]> {
+    const rows = this.ctx.storage.sql
+      .exec(
+        `SELECT
+           c.kind, c.id, c.version, c.name, c.description, c.sha256, c.r2_key,
+           c.signing_key, c.signature, c.payload_prefix, c.recommended, c.auto_load_cloud,
+           c.published_by, c.published_at, c.deleted_at,
+           k.fingerprint AS key_fingerprint,
+           k.label AS key_label,
+           k.revoked_at AS key_revoked_at
+         FROM catalog_items c
+         LEFT JOIN org_signing_keys k ON k.key = c.signing_key
+         WHERE c.deleted_at IS NULL
+           AND (? IS NULL OR c.kind = ?)
+           AND (? = 0 OR c.auto_load_cloud = 1)
+         ORDER BY c.published_at DESC, c.kind ASC, c.id ASC, c.version ASC`,
+        options.kind ?? null,
+        options.kind ?? null,
+        options.autoLoadCloud ? 1 : 0
+      )
+      .toArray() as unknown as CatalogItemRow[];
+    return Promise.all(rows.map(toOrgCatalogItem));
+  }
+
+  private async readCatalogItem(kind: OrgCatalogKind, id: string, version: string): Promise<OrgCatalogItem | undefined> {
+    const row = this.ctx.storage.sql
+      .exec(
+        `SELECT
+           c.kind, c.id, c.version, c.name, c.description, c.sha256, c.r2_key,
+           c.signing_key, c.signature, c.payload_prefix, c.recommended, c.auto_load_cloud,
+           c.published_by, c.published_at, c.deleted_at,
+           k.fingerprint AS key_fingerprint,
+           k.label AS key_label,
+           k.revoked_at AS key_revoked_at
+         FROM catalog_items c
+         LEFT JOIN org_signing_keys k ON k.key = c.signing_key
+         WHERE c.kind = ? AND c.id = ? AND c.version = ? AND c.deleted_at IS NULL`,
+        kind,
+        id,
+        version
+      )
+      .toArray()[0] as unknown as CatalogItemRow | undefined;
+    return row ? toOrgCatalogItem(row) : undefined;
+  }
+
+  private async requireAdminCaller(
+    orgId: string,
+    userId: string,
+    isRunner: boolean,
+    hintedAdmin?: boolean
+  ): Promise<Response | undefined> {
+    if (isRunner) return json({ error: "forbidden" }, 403);
+    const { active, isAdmin } = await this.resolveIsAdmin(orgId, userId, hintedAdmin);
+    if (!active || !isAdmin) return json({ error: "forbidden" }, 403);
+    return undefined;
   }
 
   private readPolicies(): OrgPolicies {
@@ -1161,17 +1345,21 @@ export class OrgRoom extends DurableObject<Env> {
     const orgId = this.ensureOrgId(headerOrgId);
     const adminHeader = request.headers.get(AUTH_ORG_ADMIN_HEADER);
     const hintedAdmin = adminHeader === "1" ? true : adminHeader === "0" ? false : undefined;
+    const isRunner = request.headers.has(RUNNER_DEVICE_HEADER);
 
     if (url.pathname === "/ws") {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected websocket" }, 426);
       }
+      if (isRunner) return json({ error: "forbidden" }, 403);
       const { isAdmin } = await this.resolveIsAdmin(orgId, userId, hintedAdmin);
       const device = url.searchParams.get("device") ?? undefined;
       const pair = new WebSocketPair();
       const state: OrgSocketState = { userId, ...(device ? { device } : {}), orgId, isAdmin };
       this.ctx.acceptWebSocket(pair[1], [`user:${userId}`]);
       pair[1].serializeAttachment(state);
+      const signingKeys = this.listSigningKeys();
+      const catalogItems = await this.listCatalogItems();
       pair[1].send(
         JSON.stringify({
           type: "hello",
@@ -1179,7 +1367,9 @@ export class OrgRoom extends DurableObject<Env> {
           policies: this.readPolicies(),
           revocationEpoch: this.getRevocationEpoch(),
           shares: this.listVisibleShares(userId, isAdmin, orgId),
-          unreadNotifications: this.listUnreadNotifications(userId)
+          unreadNotifications: this.listUnreadNotifications(userId),
+          ...(signingKeys.length > 0 ? { signingKeys } : {}),
+          ...(catalogItems.length > 0 ? { catalogItems } : {})
         })
       );
       return new Response(null, { status: 101, webSocket: pair[0] });
@@ -1318,7 +1508,385 @@ export class OrgRoom extends DurableObject<Env> {
       return json({ ok: true });
     }
 
+    if (url.pathname === "/signing-keys") {
+      if (request.method === "GET") {
+        return json({ keys: this.listSigningKeys() });
+      }
+      if (request.method === "POST") {
+        const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
+        if (denied) return denied;
+        return this.handleAddSigningKey(request, userId);
+      }
+    }
+
+    const signingKeyMatch = url.pathname.match(/^\/signing-keys\/([^/]+)$/);
+    if (signingKeyMatch && request.method === "DELETE") {
+      const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
+      if (denied) return denied;
+      return this.handleRevokeSigningKey(signingKeyMatch[1]!, userId);
+    }
+
+    if (url.pathname === "/catalog/check-signer" && request.method === "POST") {
+      const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
+      if (denied) return denied;
+      return this.handleCheckCatalogSigner(request);
+    }
+
+    if (url.pathname === "/catalog") {
+      if (request.method === "GET") {
+        const kindParam = url.searchParams.get("kind");
+        let kind: OrgCatalogKind | undefined;
+        if (kindParam !== null && kindParam !== "") {
+          if (!isOrgCatalogKind(kindParam)) {
+            return json({ error: "invalid", message: "Invalid catalog kind." }, 400);
+          }
+          kind = kindParam;
+        }
+        const autoLoadParam = url.searchParams.get("autoLoadCloud");
+        const autoLoadCloud = autoLoadParam === "1" || autoLoadParam === "true";
+        const items = await this.listCatalogItems({ kind, autoLoadCloud });
+        return json({ items });
+      }
+      if (request.method === "POST") {
+        const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
+        if (denied) return denied;
+        return this.handlePublishCatalogItem(request, userId);
+      }
+    }
+
+    const catalogItemMatch = url.pathname.match(/^\/catalog\/([^/]+)\/([^/]+)\/([^/]+)$/);
+    if (catalogItemMatch) {
+      const kind = safeDecode(catalogItemMatch[1]!);
+      const id = safeDecode(catalogItemMatch[2]!);
+      const version = safeDecode(catalogItemMatch[3]!);
+      if (!isOrgCatalogKind(kind) || !id || !CATALOG_ID_RE.test(id) || !version || !CATALOG_VERSION_RE.test(version)) {
+        return json({ error: "not_found" }, 404);
+      }
+      if (request.method === "GET") {
+        const item = await this.readCatalogItem(kind, id, version);
+        if (!item) return json({ error: "not_found" }, 404);
+        return json({ item });
+      }
+      if (request.method === "PATCH") {
+        const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
+        if (denied) return denied;
+        return this.handleUpdateCatalogItem(request, kind, id, version);
+      }
+      if (request.method === "DELETE") {
+        const denied = await this.requireAdminCaller(orgId, userId, isRunner, hintedAdmin);
+        if (denied) return denied;
+        return this.handleDeleteCatalogItem(kind, id, version);
+      }
+    }
+
     return json({ error: "not_found" }, 404);
+  }
+
+  private async handleAddSigningKey(request: Request, userId: string): Promise<Response> {
+    const raw = await readJsonBody(request, 8 * 1024);
+    if (!isPlainObject(raw)) return json({ error: "invalid", message: "Expected JSON object." }, 400);
+    const key = parseOrgSigningKey(raw.key);
+    if (!key) {
+      return json({ error: "invalid_key", message: "The key must be a 32-byte Ed25519 public key, base64url without padding." }, 400);
+    }
+    if (raw.label !== undefined && typeof raw.label !== "string") {
+      return json({ error: "invalid", message: "Label must be a string." }, 400);
+    }
+    const label = typeof raw.label === "string" ? raw.label.trim() : "";
+    if (label.length > 128) {
+      return json({ error: "invalid", message: "Label must be at most 128 characters." }, 400);
+    }
+    const fingerprint = await pluginKeyFingerprint(key);
+    const now = Date.now();
+    const outcome = this.ctx.storage.transactionSync((): { error: string; message: string } | { created: OrgSigningKey } => {
+      const existing = this.ctx.storage.sql
+        .exec("SELECT * FROM org_signing_keys WHERE key = ?", key)
+        .toArray()[0] as unknown as OrgSigningKeyRow | undefined;
+      if (existing) {
+        if (existing.revoked_at !== null) {
+          return { error: "key_revoked", message: "This signing key was revoked and cannot be re-added." };
+        }
+        return { error: "key_exists", message: "This signing key is already registered." };
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO org_signing_keys (key, fingerprint, label, added_by, created_at, revoked_at, revoked_by)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+        key,
+        fingerprint,
+        label,
+        userId,
+        now
+      );
+      return {
+        created: {
+          key,
+          fingerprint,
+          label,
+          addedBy: userId,
+          createdAt: now,
+          revokedAt: null,
+          revokedBy: null
+        }
+      };
+    });
+    if ("error" in outcome) {
+      return json({ error: outcome.error, message: outcome.message }, 409);
+    }
+    this.broadcast({ type: "org_signing_key_updated", key: outcome.created });
+    return json({ key: outcome.created }, 201);
+  }
+
+  private handleRevokeSigningKey(rawKeySegment: string, userId: string): Response {
+    const decoded = safeDecode(rawKeySegment);
+    const key = parseOrgSigningKey(decoded);
+    if (!key) {
+      return json({ error: "unknown_key", message: "No such signing key in this organization." }, 404);
+    }
+    const now = Date.now();
+    const updated = this.ctx.storage.transactionSync((): OrgSigningKey | undefined => {
+      const existing = this.ctx.storage.sql
+        .exec("SELECT * FROM org_signing_keys WHERE key = ?", key)
+        .toArray()[0] as unknown as OrgSigningKeyRow | undefined;
+      if (!existing) return undefined;
+      if (existing.revoked_at === null) {
+        this.ctx.storage.sql.exec(
+          "UPDATE org_signing_keys SET revoked_at = ?, revoked_by = ? WHERE key = ?",
+          now,
+          userId,
+          key
+        );
+      }
+      const next = this.ctx.storage.sql
+        .exec("SELECT * FROM org_signing_keys WHERE key = ?", key)
+        .toArray()[0] as unknown as OrgSigningKeyRow;
+      return toOrgSigningKey(next);
+    });
+    if (!updated) {
+      return json({ error: "unknown_key", message: "No such signing key in this organization." }, 404);
+    }
+    this.broadcast({ type: "org_signing_key_updated", key: updated });
+    return json({ revoked: true, key: updated });
+  }
+
+  private checkSigningKeyTrust(signingKey: string): Response | undefined {
+    const row = this.ctx.storage.sql
+      .exec("SELECT revoked_at FROM org_signing_keys WHERE key = ?", signingKey)
+      .toArray()[0] as { revoked_at: number | null } | undefined;
+    if (!row) {
+      return json({ error: "untrusted_signing_key", message: "Signing key is not registered in this organization." }, 403);
+    }
+    if (row.revoked_at !== null) {
+      return json({ error: "revoked_signing_key", message: "This signing key was revoked." }, 403);
+    }
+    return undefined;
+  }
+
+  private async handleCheckCatalogSigner(request: Request): Promise<Response> {
+    const raw = await readJsonBody(request, 8 * 1024);
+    if (!isPlainObject(raw)) return json({ error: "invalid", message: "Expected JSON object." }, 400);
+    const signingKey = parseOrgSigningKey(raw.signingKey);
+    if (!signingKey) {
+      return json({ error: "invalid_key", message: "Invalid signing key." }, 400);
+    }
+    const refused = this.checkSigningKeyTrust(signingKey);
+    if (refused) return refused;
+    return json({ ok: true, key: signingKey });
+  }
+
+  private async handlePublishCatalogItem(request: Request, userId: string): Promise<Response> {
+    const raw = await readJsonBody(request, 16 * 1024);
+    if (!isPlainObject(raw)) return json({ error: "invalid", message: "Expected JSON object." }, 400);
+    const kind = raw.kind;
+    const id = raw.id;
+    const version = raw.version;
+    const name = raw.name;
+    const description = raw.description;
+    const sha256 = raw.sha256;
+    const r2Key = raw.r2Key;
+    const signingKey = parseOrgSigningKey(raw.signingKey);
+    const signature = raw.signature;
+    const payloadPrefix = raw.payloadPrefix;
+    const recommended = raw.recommended;
+    const autoLoadCloud = raw.autoLoadCloud;
+
+    if (
+      !isOrgCatalogKind(kind) ||
+      typeof id !== "string" ||
+      !CATALOG_ID_RE.test(id) ||
+      typeof version !== "string" ||
+      !CATALOG_VERSION_RE.test(version) ||
+      typeof name !== "string" ||
+      name.trim().length === 0 ||
+      name.trim().length > 256 ||
+      typeof description !== "string" ||
+      description.length > 2048 ||
+      typeof sha256 !== "string" ||
+      !SHA256_HEX_RE.test(sha256) ||
+      typeof r2Key !== "string" ||
+      r2Key.length === 0 ||
+      r2Key.length > 512 ||
+      !signingKey ||
+      typeof signature !== "string" ||
+      signature.length === 0 ||
+      signature.length > 512 ||
+      typeof payloadPrefix !== "string" ||
+      payloadPrefix.length === 0 ||
+      payloadPrefix.length > 64 ||
+      typeof recommended !== "boolean" ||
+      typeof autoLoadCloud !== "boolean"
+    ) {
+      return json({ error: "invalid", message: "Invalid catalog metadata." }, 400);
+    }
+
+    const now = Date.now();
+    const trustErr = this.ctx.storage.transactionSync((): { error: string; message: string } | null => {
+      const keyRow = this.ctx.storage.sql
+        .exec("SELECT revoked_at FROM org_signing_keys WHERE key = ?", signingKey)
+        .toArray()[0] as { revoked_at: number | null } | undefined;
+      if (!keyRow) {
+        return { error: "untrusted_signing_key", message: "Signing key is not registered in this organization." };
+      }
+      if (keyRow.revoked_at !== null) {
+        return { error: "revoked_signing_key", message: "This signing key was revoked." };
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO catalog_items (
+           kind, id, version, name, description, sha256, r2_key,
+           signing_key, signature, payload_prefix, recommended, auto_load_cloud,
+           published_by, published_at, deleted_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT (kind, id, version) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           sha256 = excluded.sha256,
+           r2_key = excluded.r2_key,
+           signing_key = excluded.signing_key,
+           signature = excluded.signature,
+           payload_prefix = excluded.payload_prefix,
+           recommended = excluded.recommended,
+           auto_load_cloud = excluded.auto_load_cloud,
+           published_by = excluded.published_by,
+           published_at = excluded.published_at,
+           deleted_at = NULL`,
+        kind,
+        id,
+        version,
+        name.trim(),
+        description,
+        sha256,
+        r2Key,
+        signingKey,
+        signature,
+        payloadPrefix,
+        recommended ? 1 : 0,
+        autoLoadCloud ? 1 : 0,
+        userId,
+        now
+      );
+      return null;
+    });
+    if (trustErr) {
+      return json({ error: trustErr.error, message: trustErr.message }, 403);
+    }
+    const item = (await this.readCatalogItem(kind, id, version))!;
+    this.broadcast({ type: "org_catalog_updated", action: "upsert", item });
+    return json({ item }, 201);
+  }
+
+  private async handleUpdateCatalogItem(
+    request: Request,
+    kind: OrgCatalogKind,
+    id: string,
+    version: string
+  ): Promise<Response> {
+    const raw = await readJsonBody(request, 16 * 1024);
+    if (!isPlainObject(raw)) return json({ error: "invalid", message: "Expected JSON object." }, 400);
+    const allowedKeys = new Set(["recommended", "autoLoadCloud", "name", "description"]);
+    const entries = Object.entries(raw);
+    if (entries.length === 0) return json({ error: "invalid", message: "Empty patch." }, 400);
+    let recommended: boolean | undefined;
+    let autoLoadCloud: boolean | undefined;
+    let name: string | undefined;
+    let description: string | undefined;
+    for (const [k, v] of entries) {
+      if (!allowedKeys.has(k)) {
+        return json({ error: "invalid", message: `Unknown field: ${k}` }, 400);
+      }
+      if (k === "recommended") {
+        if (typeof v !== "boolean") return json({ error: "invalid", message: "recommended must be boolean." }, 400);
+        recommended = v;
+      } else if (k === "autoLoadCloud") {
+        if (typeof v !== "boolean") return json({ error: "invalid", message: "autoLoadCloud must be boolean." }, 400);
+        autoLoadCloud = v;
+      } else if (k === "name") {
+        if (typeof v !== "string" || v.trim().length === 0 || v.trim().length > 256) {
+          return json({ error: "invalid", message: "name must be a non-empty string up to 256 chars." }, 400);
+        }
+        name = v.trim();
+      } else if (k === "description") {
+        if (typeof v !== "string" || v.length > 2048) {
+          return json({ error: "invalid", message: "description must be a string up to 2048 chars." }, 400);
+        }
+        description = v;
+      }
+    }
+
+    const updated = this.ctx.storage.transactionSync((): boolean => {
+      const existing = this.ctx.storage.sql
+        .exec(
+          "SELECT recommended, auto_load_cloud, name, description FROM catalog_items WHERE kind = ? AND id = ? AND version = ? AND deleted_at IS NULL",
+          kind,
+          id,
+          version
+        )
+        .toArray()[0] as
+        | { recommended: number; auto_load_cloud: number; name: string; description: string }
+        | undefined;
+      if (!existing) return false;
+      this.ctx.storage.sql.exec(
+        `UPDATE catalog_items
+         SET recommended = ?, auto_load_cloud = ?, name = ?, description = ?
+         WHERE kind = ? AND id = ? AND version = ? AND deleted_at IS NULL`,
+        recommended !== undefined ? (recommended ? 1 : 0) : existing.recommended,
+        autoLoadCloud !== undefined ? (autoLoadCloud ? 1 : 0) : existing.auto_load_cloud,
+        name !== undefined ? name : existing.name,
+        description !== undefined ? description : existing.description,
+        kind,
+        id,
+        version
+      );
+      return true;
+    });
+    if (!updated) return json({ error: "not_found" }, 404);
+    const item = (await this.readCatalogItem(kind, id, version))!;
+    this.broadcast({ type: "org_catalog_updated", action: "upsert", item });
+    return json({ item });
+  }
+
+  private handleDeleteCatalogItem(kind: OrgCatalogKind, id: string, version: string): Response {
+    const now = Date.now();
+    const r2Key = this.ctx.storage.transactionSync((): string | undefined => {
+      const existing = this.ctx.storage.sql
+        .exec(
+          "SELECT r2_key FROM catalog_items WHERE kind = ? AND id = ? AND version = ? AND deleted_at IS NULL",
+          kind,
+          id,
+          version
+        )
+        .toArray()[0] as { r2_key: string } | undefined;
+      if (!existing) return undefined;
+      this.ctx.storage.sql.exec(
+        "UPDATE catalog_items SET deleted_at = ? WHERE kind = ? AND id = ? AND version = ? AND deleted_at IS NULL",
+        now,
+        kind,
+        id,
+        version
+      );
+      return existing.r2_key;
+    });
+    if (!r2Key) return json({ error: "not_found" }, 404);
+    this.broadcast({ type: "org_catalog_updated", action: "delete", kind, id, version });
+    return json({ deleted: true, r2Key });
   }
 
   private async handleGetShare(

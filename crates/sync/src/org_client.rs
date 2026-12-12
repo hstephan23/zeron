@@ -8,7 +8,10 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use zeron_proto::{OrgNotification, OrgPolicies, ShareSummary, SubscriptionState};
+use zeron_proto::{
+    OrgCatalogItem, OrgCatalogKind, OrgNotification, OrgPolicies, OrgSigningKey, ShareSummary,
+    SubscriptionState,
+};
 
 use crate::types::{StaticUrl, SyncError, UrlProvider};
 
@@ -38,6 +41,8 @@ pub enum OrgRoomEvent {
         shares: Vec<ShareSummary>,
         revocation_epoch: u64,
         unread_notifications: Vec<OrgNotification>,
+        signing_keys: Vec<OrgSigningKey>,
+        catalog_items: Vec<OrgCatalogItem>,
     },
     PolicyUpdate(OrgPolicies),
     ShareUpsert(ShareSummary),
@@ -48,6 +53,14 @@ pub enum OrgRoomEvent {
     MemberRevoked {
         user_id: String,
         epoch: u64,
+    },
+    SigningKeyUpdated(OrgSigningKey),
+    CatalogUpdated {
+        action: String,
+        item: Option<OrgCatalogItem>,
+        kind: Option<String>,
+        id: Option<String>,
+        version: Option<String>,
     },
 }
 
@@ -65,6 +78,10 @@ enum OrgServerMsg {
         revocation_epoch: u64,
         #[serde(default, rename = "unreadNotifications")]
         unread_notifications: Vec<OrgNotification>,
+        #[serde(default, rename = "signingKeys")]
+        signing_keys: Vec<OrgSigningKey>,
+        #[serde(default, rename = "catalogItems")]
+        catalog_items: Vec<OrgCatalogItem>,
     },
     PolicyUpdate {
         policies: OrgPolicies,
@@ -85,6 +102,21 @@ enum OrgServerMsg {
         #[serde(default)]
         epoch: u64,
     },
+    OrgSigningKeyUpdated {
+        key: OrgSigningKey,
+    },
+    OrgCatalogUpdated {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        item: Option<OrgCatalogItem>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -95,6 +127,8 @@ struct Shared {
     shares: HashMap<String, ShareSummary>,
     policies: OrgPolicies,
     revocation_epoch: u64,
+    signing_keys: HashMap<String, OrgSigningKey>,
+    catalog_items: HashMap<(OrgCatalogKind, String, String), OrgCatalogItem>,
     connected: bool,
     revoked: bool,
     state: SubscriptionState,
@@ -241,6 +275,20 @@ impl OrgClient {
     pub fn state(&self) -> (SubscriptionState, Option<String>) {
         let shared = lock(&self.shared);
         (shared.state, shared.last_error.clone())
+    }
+
+    pub fn signing_keys(&self) -> Vec<OrgSigningKey> {
+        let mut out: Vec<_> = lock(&self.shared).signing_keys.values().cloned().collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.key.cmp(&b.key)));
+        out
+    }
+
+    pub fn catalog_items(&self) -> Vec<OrgCatalogItem> {
+        let mut out: Vec<_> = lock(&self.shared).catalog_items.values().cloned().collect();
+        out.sort_by(|a, b| {
+            (a.kind, &a.id, &a.version).cmp(&(b.kind, &b.id, &b.version))
+        });
+        out
     }
 
     pub fn redial(&self) {
@@ -585,6 +633,8 @@ impl Actor {
                 shares,
                 revocation_epoch,
                 unread_notifications,
+                signing_keys,
+                catalog_items,
             } => {
                 let state_changed = {
                     let mut shared = lock(&self.shared);
@@ -595,6 +645,17 @@ impl Actor {
                     shared.shares.clear();
                     for share in &shares {
                         shared.shares.insert(share.chat_id.clone(), share.clone());
+                    }
+                    shared.signing_keys.clear();
+                    for key in &signing_keys {
+                        shared.signing_keys.insert(key.key.clone(), key.clone());
+                    }
+                    shared.catalog_items.clear();
+                    for item in &catalog_items {
+                        shared.catalog_items.insert(
+                            (item.kind, item.id.clone(), item.version.clone()),
+                            item.clone(),
+                        );
                     }
                     shared.connected = true;
                     let changed = shared.state != SubscriptionState::Ready
@@ -609,6 +670,8 @@ impl Actor {
                     shares,
                     revocation_epoch,
                     unread_notifications,
+                    signing_keys,
+                    catalog_items,
                 });
                 let _ = self.events.send(OrgRoomEvent::Connected);
                 if state_changed {
@@ -646,6 +709,54 @@ impl Actor {
                 let _ = self
                     .events
                     .send(OrgRoomEvent::MemberRevoked { user_id, epoch });
+            }
+            OrgServerMsg::OrgSigningKeyUpdated { key } => {
+                {
+                    let mut shared = lock(&self.shared);
+                    shared.signing_keys.insert(key.key.clone(), key.clone());
+                    let revoked = key.revoked_at.is_some();
+                    for item in shared.catalog_items.values_mut() {
+                        if item.signing_key == key.key {
+                            item.signer_revoked = revoked;
+                            item.org_verified = !revoked;
+                            item.signer_label = key.label.clone();
+                            item.signer_fingerprint = key.fingerprint.clone();
+                        }
+                    }
+                }
+                let _ = self.events.send(OrgRoomEvent::SigningKeyUpdated(key));
+            }
+            OrgServerMsg::OrgCatalogUpdated {
+                action,
+                item,
+                kind,
+                id,
+                version,
+            } => {
+                {
+                    let mut shared = lock(&self.shared);
+                    if action == "delete" || item.is_none() {
+                        if let (Some(kind_s), Some(id_s)) = (kind.as_deref(), id.as_deref()) {
+                            shared.catalog_items.retain(|(k, i, v), _| {
+                                !(k.as_str() == kind_s
+                                    && i == id_s
+                                    && version.as_deref().is_none_or(|ver| ver == v))
+                            });
+                        }
+                    } else if let Some(ref updated) = item {
+                        shared.catalog_items.insert(
+                            (updated.kind, updated.id.clone(), updated.version.clone()),
+                            updated.clone(),
+                        );
+                    }
+                }
+                let _ = self.events.send(OrgRoomEvent::CatalogUpdated {
+                    action,
+                    item,
+                    kind,
+                    id,
+                    version,
+                });
             }
             OrgServerMsg::Unknown => {}
         }
@@ -1155,6 +1266,179 @@ mod tests {
         let (final_state, final_err) = client.state();
         assert_eq!(final_state, SubscriptionState::Failed);
         assert!(final_err.as_deref().is_some_and(|e| e.contains("4403")));
+
+        client.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn org_client_handles_hello_and_live_signing_keys_and_catalog_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "orgId": "org-1",
+                    "shares": [],
+                    "revocationEpoch": 1,
+                    "signingKeys": [
+                        {
+                            "key": "k1",
+                            "fingerprint": "fp-1",
+                            "label": "Alice",
+                            "addedBy": "u1",
+                            "createdAt": 100
+                        }
+                    ],
+                    "catalogItems": [
+                        {
+                            "kind": "plugin",
+                            "id": "p1",
+                            "version": "1.0.0",
+                            "name": "Plugin One",
+                            "description": "",
+                            "sha256": "abc",
+                            "r2Key": "org-catalog/org-1/plugin/p1/1.0.0",
+                            "signingKey": "k1",
+                            "signerFingerprint": "fp-1",
+                            "signerLabel": "Alice",
+                            "signerRevoked": false,
+                            "orgVerified": true,
+                            "signature": "sig",
+                            "recommended": true,
+                            "autoLoadCloud": false,
+                            "publishedBy": "u1",
+                            "publishedAt": 100
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "org_signing_key_updated",
+                    "key": {
+                        "key": "k1",
+                        "fingerprint": "fp-1",
+                        "label": "Alice",
+                        "addedBy": "u1",
+                        "createdAt": 100,
+                        "revokedAt": 200,
+                        "revokedBy": "u1"
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "org_catalog_updated",
+                    "action": "upsert",
+                    "item": {
+                        "kind": "theme",
+                        "id": "t1",
+                        "version": "1.0.0",
+                        "name": "Acme Dark",
+                        "description": "",
+                        "sha256": "def",
+                        "r2Key": "org-catalog/org-1/theme/t1/1.0.0",
+                        "signingKey": "k2",
+                        "signerFingerprint": "fp-2",
+                        "signerLabel": "Bob",
+                        "signerRevoked": false,
+                        "orgVerified": true,
+                        "signature": "sig2",
+                        "recommended": false,
+                        "autoLoadCloud": true,
+                        "publishedBy": "u2",
+                        "publishedAt": 250
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "org_catalog_updated",
+                    "action": "delete",
+                    "kind": "plugin",
+                    "id": "p1",
+                    "version": "1.0.0"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let _ = ws.next().await;
+        });
+
+        let client = OrgClient::spawn(
+            Arc::new(StaticUrl(format!("ws://{addr}/org/org-1/ws?device=d1"))),
+            None,
+            None,
+        );
+        let mut events = client.events();
+
+        let mut saw_hello = false;
+        let mut saw_key_update = false;
+        let mut saw_upsert = false;
+        let mut saw_delete = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(saw_hello && saw_key_update && saw_upsert && saw_delete) {
+                match events.recv().await.unwrap() {
+                    OrgRoomEvent::Hello {
+                        signing_keys,
+                        catalog_items,
+                        ..
+                    } if signing_keys.len() == 1 && catalog_items.len() == 1 => {
+                        saw_hello = true;
+                    }
+                    OrgRoomEvent::SigningKeyUpdated(k) if k.key == "k1" && k.revoked_at == Some(200) => {
+                        saw_key_update = true;
+                    }
+                    OrgRoomEvent::CatalogUpdated {
+                        action,
+                        item: Some(it),
+                        ..
+                    } if action == "upsert" && it.id == "t1" => {
+                        saw_upsert = true;
+                    }
+                    OrgRoomEvent::CatalogUpdated {
+                        action,
+                        item: None,
+                        kind: Some(kind),
+                        id: Some(id),
+                        ..
+                    } if action == "delete" && kind == "plugin" && id == "p1" => {
+                        saw_delete = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("received signing key and catalog events");
+
+        let keys = client.signing_keys();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].revoked_at, Some(200));
+
+        let items = client.catalog_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, OrgCatalogKind::Theme);
+        assert_eq!(items[0].id, "t1");
 
         client.shutdown().await;
         server.await.unwrap();

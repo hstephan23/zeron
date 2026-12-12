@@ -355,6 +355,11 @@ export const purgeOrgVault = async (env: PurgeEnv, orgId: string): Promise<numbe
   return result.value.pendingRevocations;
 };
 
+export const purgeOrgCatalogBlobs = async (env: PurgeEnv, orgId: string): Promise<number> => {
+  if (!env.BLOBS) return 0;
+  return deletePrefix(env.BLOBS, `org-catalog/${orgId}/`);
+};
+
 export interface OrgPurgeReport {
   readonly orgId: string;
   readonly orgRoomPurged: boolean;
@@ -364,6 +369,7 @@ export interface OrgPurgeReport {
   readonly cloudSessionsLeft: number;
   readonly orgCloudSessionsLeft: number;
   readonly vaultPendingRevocations: number;
+  readonly catalogBlobs: number;
 }
 
 export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
@@ -422,6 +428,7 @@ export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
     }
 
     const vaultPendingRevocations = await step.do("org-vault", STEP, () => purgeOrgVault(env, orgId));
+    const catalogBlobs = await step.do("org-catalog", STEP, () => purgeOrgCatalogBlobs(env, orgId));
 
     return {
       orgId,
@@ -431,7 +438,8 @@ export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
       devices,
       cloudSessionsLeft,
       orgCloudSessionsLeft,
-      vaultPendingRevocations
+      vaultPendingRevocations,
+      catalogBlobs
     };
   }
 }

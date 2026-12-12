@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use zeron_proto::{
-    OrgNotification, OrgPolicies, ShareRole, ShareSummary, SharesFeedSnapshot, SubscriptionState,
-    WorkspaceScope,
+    OrgCatalogItem, OrgCatalogKind, OrgNotification, OrgPolicies, OrgSigningKey, ShareRole,
+    ShareSummary, SharesFeedSnapshot, SubscriptionState, WorkspaceScope,
 };
 use zeron_sync::{OrgClient, OrgRoomEvent, OrgTokenRefresher, SyncError, UrlProvider};
 
@@ -50,6 +50,24 @@ impl SeenNotifications {
     }
 }
 
+#[derive(Default)]
+struct OrgCatalogCache {
+    org_id: Option<String>,
+    keys: Vec<OrgSigningKey>,
+    items: Vec<OrgCatalogItem>,
+    keys_loaded: bool,
+    items_loaded: bool,
+    ws_gen: u64,
+}
+
+fn sort_signing_keys(keys: &mut Vec<OrgSigningKey>) {
+    keys.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.key.cmp(&b.key)));
+}
+
+fn sort_catalog_items(items: &mut Vec<OrgCatalogItem>) {
+    items.sort_by(|a, b| (a.kind, &a.id, &a.version).cmp(&(b.kind, &b.id, &b.version)));
+}
+
 struct OrgSyncInner {
     scope: WorkspaceScope,
     edge: Option<EdgeConfig>,
@@ -61,6 +79,9 @@ struct OrgSyncInner {
     shares_tx: watch::Sender<Vec<ShareSummary>>,
     shares_feed_tx: watch::Sender<SharesFeedSnapshot>,
     policies_tx: watch::Sender<OrgPolicies>,
+    catalog_cache: Mutex<OrgCatalogCache>,
+    signing_keys_tx: watch::Sender<(Option<String>, Vec<OrgSigningKey>)>,
+    catalog_items_tx: watch::Sender<(Option<String>, Vec<OrgCatalogItem>)>,
     notifications: broadcast::Sender<OrgNotification>,
     seen_notifications: Mutex<SeenNotifications>,
     comment_updates: broadcast::Sender<(String, zeron_proto::SessionComment)>,
@@ -116,6 +137,8 @@ impl OrgSync {
             error: None,
         });
         let (policies_tx, _) = watch::channel(OrgPolicies::default());
+        let (signing_keys_tx, _) = watch::channel((initial_org.clone(), Vec::new()));
+        let (catalog_items_tx, _) = watch::channel((initial_org.clone(), Vec::new()));
         let (notifications, _) = broadcast::channel(64);
         let (comment_updates, _) = broadcast::channel(128);
         Self {
@@ -124,12 +147,18 @@ impl OrgSync {
                 edge,
                 http: reqwest::Client::new(),
                 auth: Mutex::new(None),
-                org_id: Mutex::new(initial_org),
+                org_id: Mutex::new(initial_org.clone()),
                 client: Mutex::new(None),
                 feed_lock: Mutex::new(()),
                 shares_tx,
                 shares_feed_tx,
                 policies_tx,
+                catalog_cache: Mutex::new(OrgCatalogCache {
+                    org_id: initial_org,
+                    ..OrgCatalogCache::default()
+                }),
+                signing_keys_tx,
+                catalog_items_tx,
                 notifications,
                 seen_notifications: Mutex::new(SeenNotifications::default()),
                 comment_updates,
@@ -147,7 +176,11 @@ impl OrgSync {
         if let Some(org) = auth.state().org_id().map(ToOwned::to_owned)
             && !org.trim().is_empty()
         {
-            *lock(&self.inner.org_id) = Some(org);
+            let prev = lock(&self.inner.org_id).clone();
+            *lock(&self.inner.org_id) = Some(org.clone());
+            if prev.as_deref() != Some(org.as_str()) {
+                self.clear_catalog_cache(Some(org));
+            }
         }
         *lock(&self.inner.auth) = Some(auth.clone());
 
@@ -213,6 +246,7 @@ impl OrgSync {
 
             let Some(org_id) = active_org else {
                 lock(&self.inner.seen_notifications).clear();
+                self.clear_catalog_cache(None);
                 self.update_feed_with_shares(Vec::new(), SubscriptionState::Ready, None, None);
                 *lock(&self.inner.client) = None;
                 let Some(rx) = auth_rx.as_mut() else {
@@ -232,6 +266,7 @@ impl OrgSync {
             let org_changed = self.shares_feed_snapshot().org_id.as_deref() != Some(org_id.as_str());
             if org_changed {
                 lock(&self.inner.seen_notifications).clear();
+                self.clear_catalog_cache(Some(org_id.clone()));
             }
             self.set_feed_state(
                 SubscriptionState::Loading,
@@ -282,6 +317,8 @@ impl OrgSync {
                             policies,
                             shares,
                             unread_notifications,
+                            signing_keys,
+                            catalog_items,
                             ..
                         }) => {
                             let resolved_org = if hello_org_id.is_empty() {
@@ -291,10 +328,15 @@ impl OrgSync {
                             };
                             *lock(&self.inner.org_id) = Some(resolved_org.clone());
                             self.inner.policies_tx.send_replace(policies);
+                            let _hello_gen = self.apply_hello_catalog(
+                                &resolved_org,
+                                signing_keys,
+                                catalog_items,
+                            );
                             self.update_feed_with_shares(
                                 shares,
                                 SubscriptionState::Ready,
-                                Some(resolved_org),
+                                Some(resolved_org.clone()),
                                 None,
                             );
                             self.forward_notifications(unread_notifications);
@@ -311,6 +353,25 @@ impl OrgSync {
                         Ok(OrgRoomEvent::Notification(notification)) => {
                             self.forward_notifications(vec![notification]);
                         }
+                        Ok(OrgRoomEvent::SigningKeyUpdated(key)) => {
+                            self.apply_signing_key_updated(&org_id, key);
+                        }
+                        Ok(OrgRoomEvent::CatalogUpdated {
+                            action,
+                            item,
+                            kind,
+                            id,
+                            version,
+                        }) => {
+                            self.apply_catalog_updated(
+                                &org_id,
+                                &action,
+                                item,
+                                kind.as_deref(),
+                                id.as_deref(),
+                                version.as_deref(),
+                            );
+                        }
                         Ok(OrgRoomEvent::Disconnected) => {
                             self.set_feed_state(
                                 SubscriptionState::Disconnected,
@@ -324,6 +385,7 @@ impl OrgSync {
                                 .state()
                                 .1
                                 .or_else(|| Some("auth rejected".into()));
+                            self.clear_catalog_cache(Some(org_id.clone()));
                             self.set_feed_state(
                                 SubscriptionState::Failed,
                                 Some(org_id.clone()),
@@ -357,6 +419,7 @@ impl OrgSync {
                                 );
                             }
                             SubscriptionState::Failed => {
+                                self.clear_catalog_cache(Some(org_id.clone()));
                                 self.set_feed_state(
                                     SubscriptionState::Failed,
                                     Some(org_id.clone()),
@@ -379,6 +442,24 @@ impl OrgSync {
                             let (state, error) = client.state();
                             let clear = state == SubscriptionState::Failed;
                             let shares = if clear { Vec::new() } else { client.shares() };
+                            if clear {
+                                self.clear_catalog_cache(Some(org_id.clone()));
+                            } else {
+                                let lagged_gen = self.apply_hello_catalog(
+                                    &org_id,
+                                    client.signing_keys(),
+                                    client.catalog_items(),
+                                );
+                                if self.inner.edge.is_some() {
+                                    let org_sync_bg = self.clone();
+                                    let org_bg = org_id.clone();
+                                    tokio::spawn(async move {
+                                        org_sync_bg
+                                            .refresh_catalog_if_unchanged(&org_bg, lagged_gen)
+                                            .await;
+                                    });
+                                }
+                            }
                             self.update_feed_with_shares(
                                 shares,
                                 state,
@@ -440,6 +521,303 @@ impl OrgSync {
 
     pub fn policies_snapshot(&self) -> OrgPolicies {
         self.inner.policies_tx.borrow().clone()
+    }
+
+    pub fn watch_signing_keys(&self) -> watch::Receiver<(Option<String>, Vec<OrgSigningKey>)> {
+        self.inner.signing_keys_tx.subscribe()
+    }
+
+    pub fn signing_keys_snapshot(&self) -> (Option<String>, Vec<OrgSigningKey>) {
+        self.inner.signing_keys_tx.borrow().clone()
+    }
+
+    pub fn signing_keys_loaded(&self) -> bool {
+        lock(&self.inner.catalog_cache).keys_loaded
+    }
+
+    pub fn watch_catalog_items(&self) -> watch::Receiver<(Option<String>, Vec<OrgCatalogItem>)> {
+        self.inner.catalog_items_tx.subscribe()
+    }
+
+    pub fn catalog_items_snapshot(&self) -> (Option<String>, Vec<OrgCatalogItem>) {
+        self.inner.catalog_items_tx.borrow().clone()
+    }
+
+    pub fn org_signing_key_for(&self, key: &str) -> Option<(Option<String>, OrgSigningKey)> {
+        let (org_id, keys) = self.signing_keys_snapshot();
+        keys.into_iter()
+            .find(|k| k.key == key)
+            .map(|found| (org_id, found))
+    }
+
+    pub fn seed_signing_keys_for_test(&self, org_id: Option<&str>, mut keys: Vec<OrgSigningKey>) {
+        let resolved_org = org_id
+            .map(str::to_owned)
+            .or_else(|| self.active_org_id());
+        if let Some(ref org) = resolved_org {
+            *lock(&self.inner.org_id) = Some(org.clone());
+        }
+        sort_signing_keys(&mut keys);
+        let mut cache = lock(&self.inner.catalog_cache);
+        cache.org_id = resolved_org;
+        cache.keys = keys;
+        cache.keys_loaded = true;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    pub fn seed_catalog_items_for_test(&self, org_id: Option<&str>, mut items: Vec<OrgCatalogItem>) {
+        let resolved_org = org_id
+            .map(str::to_owned)
+            .or_else(|| self.active_org_id());
+        if let Some(ref org) = resolved_org {
+            *lock(&self.inner.org_id) = Some(org.clone());
+        }
+        sort_catalog_items(&mut items);
+        let mut cache = lock(&self.inner.catalog_cache);
+        cache.org_id = resolved_org;
+        cache.items = items;
+        cache.items_loaded = true;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    fn publish_catalog_caches_locked(&self, cache: &OrgCatalogCache) {
+        let keys_val = (cache.org_id.clone(), cache.keys.clone());
+        self.inner.signing_keys_tx.send_if_modified(|cur| {
+            if *cur == keys_val {
+                false
+            } else {
+                *cur = keys_val;
+                true
+            }
+        });
+        let items_val = (cache.org_id.clone(), cache.items.clone());
+        self.inner.catalog_items_tx.send_if_modified(|cur| {
+            if *cur == items_val {
+                false
+            } else {
+                *cur = items_val;
+                true
+            }
+        });
+    }
+
+    fn clear_catalog_cache(&self, next_org: Option<String>) {
+        let mut cache = lock(&self.inner.catalog_cache);
+        cache.org_id = next_org;
+        cache.keys.clear();
+        cache.items.clear();
+        cache.keys_loaded = false;
+        cache.items_loaded = false;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    fn apply_hello_catalog(
+        &self,
+        org_id: &str,
+        mut keys: Vec<OrgSigningKey>,
+        mut items: Vec<OrgCatalogItem>,
+    ) -> u64 {
+        sort_signing_keys(&mut keys);
+        sort_catalog_items(&mut items);
+        let mut cache = lock(&self.inner.catalog_cache);
+        cache.org_id = Some(org_id.to_owned());
+        cache.keys = keys;
+        cache.items = items;
+        cache.keys_loaded = true;
+        cache.items_loaded = true;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        let ws_gen = cache.ws_gen;
+        self.publish_catalog_caches_locked(&cache);
+        ws_gen
+    }
+
+    fn apply_signing_key_updated(&self, org_id: &str, key: OrgSigningKey) {
+        let mut cache = lock(&self.inner.catalog_cache);
+        if cache.org_id.as_deref() != Some(org_id) {
+            cache.org_id = Some(org_id.to_owned());
+            cache.keys.clear();
+            cache.items.clear();
+        }
+        if let Some(pos) = cache.keys.iter().position(|k| k.key == key.key) {
+            cache.keys[pos] = key.clone();
+        } else {
+            cache.keys.push(key.clone());
+        }
+        sort_signing_keys(&mut cache.keys);
+        let revoked = key.revoked_at.is_some();
+        for item in &mut cache.items {
+            if item.signing_key == key.key {
+                item.signer_revoked = revoked;
+                item.org_verified = !revoked;
+                item.signer_label = key.label.clone();
+                item.signer_fingerprint = key.fingerprint.clone();
+            }
+        }
+        cache.keys_loaded = true;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    fn apply_catalog_updated(
+        &self,
+        org_id: &str,
+        action: &str,
+        item: Option<OrgCatalogItem>,
+        kind: Option<&str>,
+        id: Option<&str>,
+        version: Option<&str>,
+    ) {
+        let mut cache = lock(&self.inner.catalog_cache);
+        if cache.org_id.as_deref() != Some(org_id) {
+            cache.org_id = Some(org_id.to_owned());
+            cache.keys.clear();
+            cache.items.clear();
+        }
+        if action == "delete" || item.is_none() {
+            if let (Some(kind_s), Some(id_s)) = (kind, id) {
+                cache.items.retain(|it| {
+                    !(it.kind.as_str() == kind_s
+                        && it.id == id_s
+                        && version.is_none_or(|v| v == it.version))
+                });
+            }
+        } else if let Some(updated) = item {
+            if let Some(pos) = cache
+                .items
+                .iter()
+                .position(|it| it.kind == updated.kind && it.id == updated.id && it.version == updated.version)
+            {
+                cache.items[pos] = updated;
+            } else {
+                cache.items.push(updated);
+            }
+            sort_catalog_items(&mut cache.items);
+            cache.items_loaded = true;
+        }
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    async fn refresh_catalog_if_unchanged(&self, org_id: &str, expected_gen: u64) {
+        let keys_path = format!("/org/{org_id}/signing-keys");
+        let catalog_path = format!("/org/{org_id}/catalog");
+        let (keys_res, catalog_res) = tokio::join!(
+            self.http_send(reqwest::Method::GET, &keys_path, None),
+            self.http_send(reqwest::Method::GET, &catalog_path, None),
+        );
+        let fetched_keys = match keys_res {
+            Ok(res) if res.status().is_success() => res
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<OrgSigningKey>>(v.get("keys")?.clone()).ok()),
+            _ => None,
+        };
+        let fetched_items = match catalog_res {
+            Ok(res) if res.status().is_success() => res
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<OrgCatalogItem>>(v.get("items")?.clone()).ok()),
+            _ => None,
+        };
+        if fetched_keys.is_none() && fetched_items.is_none() {
+            return;
+        }
+        let mut cache = lock(&self.inner.catalog_cache);
+        if cache.org_id.as_deref() != Some(org_id) || cache.ws_gen != expected_gen {
+            return;
+        }
+        if let Some(mut keys) = fetched_keys {
+            sort_signing_keys(&mut keys);
+            cache.keys = keys;
+            cache.keys_loaded = true;
+        }
+        if let Some(mut items) = fetched_items {
+            sort_catalog_items(&mut items);
+            cache.items = items;
+            cache.items_loaded = true;
+        }
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    pub(crate) fn replace_signing_keys_cache_for_org(
+        &self,
+        org_id: &str,
+        mut keys: Vec<OrgSigningKey>,
+    ) {
+        if self.active_org_id().as_deref() != Some(org_id) {
+            return;
+        }
+        sort_signing_keys(&mut keys);
+        let mut cache = lock(&self.inner.catalog_cache);
+        if cache.org_id.as_deref() != Some(org_id) {
+            cache.org_id = Some(org_id.to_owned());
+            cache.items.clear();
+            cache.items_loaded = false;
+        }
+        cache.keys = keys;
+        cache.keys_loaded = true;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    pub(crate) fn upsert_signing_key_cache_for_org(&self, org_id: &str, key: OrgSigningKey) {
+        if self.active_org_id().as_deref() != Some(org_id) {
+            return;
+        }
+        self.apply_signing_key_updated(org_id, key);
+    }
+
+    pub(crate) fn replace_catalog_items_cache_for_org(
+        &self,
+        org_id: &str,
+        mut items: Vec<OrgCatalogItem>,
+    ) {
+        if self.active_org_id().as_deref() != Some(org_id) {
+            return;
+        }
+        sort_catalog_items(&mut items);
+        let mut cache = lock(&self.inner.catalog_cache);
+        if cache.org_id.as_deref() != Some(org_id) {
+            cache.org_id = Some(org_id.to_owned());
+            cache.keys.clear();
+            cache.keys_loaded = false;
+        }
+        cache.items = items;
+        cache.items_loaded = true;
+        cache.ws_gen = cache.ws_gen.wrapping_add(1);
+        self.publish_catalog_caches_locked(&cache);
+    }
+
+    pub(crate) fn upsert_catalog_item_cache_for_org(&self, org_id: &str, item: OrgCatalogItem) {
+        if self.active_org_id().as_deref() != Some(org_id) {
+            return;
+        }
+        self.apply_catalog_updated(org_id, "upsert", Some(item), None, None, None);
+    }
+
+    pub(crate) fn remove_catalog_item_cache_for_org(
+        &self,
+        org_id: &str,
+        kind: OrgCatalogKind,
+        id: &str,
+        version: &str,
+    ) {
+        if self.active_org_id().as_deref() != Some(org_id) {
+            return;
+        }
+        self.apply_catalog_updated(
+            org_id,
+            "delete",
+            None,
+            Some(kind.as_str()),
+            Some(id),
+            Some(version),
+        );
     }
 
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<OrgNotification> {
@@ -1007,7 +1385,7 @@ impl OrgSync {
         }
     }
 
-    fn active_org_id(&self) -> Option<String> {
+    pub fn active_org_id(&self) -> Option<String> {
         if let Some(auth) = lock(&self.inner.auth).clone()
             && let Some(org) = auth.state().org_id()
             && !org.trim().is_empty()
@@ -1026,9 +1404,17 @@ impl OrgSync {
             })
     }
 
-    fn require_org_id(&self) -> Result<String, EngineError> {
+    pub fn require_org_id(&self) -> Result<String, EngineError> {
         self.active_org_id()
             .ok_or_else(|| EngineError::Other("no active organization".into()))
+    }
+
+    pub fn auth(&self) -> Option<Auth> {
+        lock(&self.inner.auth).clone()
+    }
+
+    pub fn edge_config(&self) -> Option<EdgeConfig> {
+        self.inner.edge.clone()
     }
 
     fn forward_notifications(&self, notifications: Vec<OrgNotification>) {
@@ -1167,7 +1553,7 @@ impl OrgSync {
         });
     }
 
-    async fn http_send(
+    pub(crate) async fn http_send(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -1237,7 +1623,7 @@ async fn decode_comment_response(
     }
 }
 
-async fn http_status_to_engine_error(res: reqwest::Response) -> EngineError {
+pub(crate) async fn http_status_to_engine_error(res: reqwest::Response) -> EngineError {
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     let parsed_err = serde_json::from_str::<serde_json::Value>(&text)
@@ -1794,6 +2180,210 @@ mod tests {
             assert!(snap.shares.is_empty(), "Failed must clear shares");
             assert!(snap.error.is_some());
         }
+
+        org_sync.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn org_sync_converges_signing_keys_and_catalog_across_reconnect_and_org_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use zeron_proto::{OrgCatalogItem, OrgCatalogKind, OrgSigningKey};
+
+        let key_a = OrgSigningKey {
+            key: "key-a".into(),
+            fingerprint: "fpa".into(),
+            label: "Alpha Key".into(),
+            added_by: "u-admin".into(),
+            created_at: 100,
+            revoked_at: None,
+            revoked_by: None,
+        };
+        let key_b = OrgSigningKey {
+            key: "key-b".into(),
+            fingerprint: "fpb".into(),
+            label: "Beta Key".into(),
+            added_by: "u-admin".into(),
+            created_at: 200,
+            revoked_at: None,
+            revoked_by: None,
+        };
+        let item_1 = OrgCatalogItem {
+            kind: OrgCatalogKind::Theme,
+            id: "acme-dark".into(),
+            version: "1.0.0".into(),
+            name: "Acme Dark".into(),
+            description: "".into(),
+            sha256: "abc".into(),
+            r2_key: "r2".into(),
+            signing_key: "key-a".into(),
+            signer_fingerprint: "fpa".into(),
+            signer_label: "Alpha Key".into(),
+            signer_revoked: false,
+            org_verified: true,
+            signature: "sig".into(),
+            recommended: true,
+            auto_load_cloud: true,
+            published_by: "u-admin".into(),
+            published_at: 100,
+        };
+
+        let ws_conn_count = Arc::new(AtomicUsize::new(0));
+        let keys_state = Arc::new(Mutex::new(vec![key_a.clone()]));
+        let items_state = Arc::new(Mutex::new(vec![item_1.clone()]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_count_srv = ws_conn_count.clone();
+        let keys_srv = keys_state.clone();
+        let items_srv = items_state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_count = ws_count_srv.clone();
+                let keys_srv = keys_srv.clone();
+                let items_srv = items_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 1024];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let conn_no = ws_count.fetch_add(1, Ordering::SeqCst);
+                        let keys_now = keys_srv.lock().unwrap().clone();
+                        let items_now = items_srv.lock().unwrap().clone();
+                        let hello = serde_json::json!({
+                            "type": "hello",
+                            "orgId": "org-1",
+                            "shares": [],
+                            "signingKeys": keys_now,
+                            "catalogItems": items_now,
+                        });
+                        let _ = ws.send(WsMessage::Text(hello.to_string())).await;
+                        if conn_no == 0 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let _ = ws.close(None).await;
+                        } else {
+                            while ws.next().await.is_some() {}
+                        }
+                        return;
+                    }
+
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            hyper_util_compat_io(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let keys_srv = keys_srv.clone();
+                                let items_srv = items_srv.clone();
+                                async move {
+                                    let method = req.method().clone();
+                                    let path = req.uri().path().to_owned();
+                                    if method == Method::GET && path == "/org/org-1/signing-keys" {
+                                        let k = keys_srv.lock().unwrap().clone();
+                                        return Ok::<_, std::convert::Infallible>(json_resp(
+                                            StatusCode::OK,
+                                            serde_json::json!({ "keys": k }),
+                                        ));
+                                    }
+                                    if method == Method::GET && path == "/org/org-1/catalog" {
+                                        let items = items_srv.lock().unwrap().clone();
+                                        return Ok(json_resp(
+                                            StatusCode::OK,
+                                            serde_json::json!({ "items": items }),
+                                        ));
+                                    }
+                                    if method == Method::GET && path == "/org/org-1/shares" {
+                                        return Ok(json_resp(
+                                            StatusCode::OK,
+                                            serde_json::json!({ "shares": [] }),
+                                        ));
+                                    }
+                                    Ok(json_resp(
+                                        StatusCode::NOT_FOUND,
+                                        serde_json::json!({ "error": "not_found" }),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::auth::AuthConfig::new(format!("http://{addr}"), tmp.path());
+        cfg.dev_user_id = "u-admin".into();
+        cfg.pinned_org_id = Some("org-1".into());
+        let auth = crate::auth::Auth::new(cfg);
+        let edge = EdgeConfig::new(format!("http://{addr}"), Arc::new(auth.clone()))
+            .with_device("dev-1")
+            .with_org(Some("org-1".into()));
+        let org_sync = OrgSync::new(WorkspaceScope::Synced, Some(edge), "dev-1".into());
+        org_sync.attach_auth(auth);
+
+        // First connection delivers key_a + item_1 via Hello.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (org_k, keys) = org_sync.signing_keys_snapshot();
+                let (org_i, items) = org_sync.catalog_items_snapshot();
+                if org_k.as_deref() == Some("org-1")
+                    && keys == vec![key_a.clone()]
+                    && org_i.as_deref() == Some("org-1")
+                    && items == vec![item_1.clone()]
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial Hello populates caches");
+
+        // Update Edge state before second WS connection; reconnect Hello converges identically to a fresh client!
+        {
+            *keys_state.lock().unwrap() = vec![key_a.clone(), key_b.clone()];
+            items_state.lock().unwrap().clear();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_org, keys) = org_sync.signing_keys_snapshot();
+                let (_org_i, items) = org_sync.catalog_items_snapshot();
+                if keys.iter().any(|k| k.key == "key-b") && items.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("reconnect converges signing keys and deleted catalog items cleanly");
+
+        // Switching active org clears cached org signing keys and catalog items immediately.
+        let mut cfg2 = crate::auth::AuthConfig::new(format!("http://{addr}"), tmp.path());
+        cfg2.dev_user_id = "u-admin".into();
+        cfg2.pinned_org_id = Some("org-2".into());
+        let auth2 = crate::auth::Auth::new(cfg2);
+        org_sync.attach_auth(auth2);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (org_k, keys) = org_sync.signing_keys_snapshot();
+                let (org_i, items) = org_sync.catalog_items_snapshot();
+                if org_k.as_deref() == Some("org-2")
+                    && keys.is_empty()
+                    && org_i.as_deref() == Some("org-2")
+                    && items.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("org switch clears previous org caches");
 
         org_sync.shutdown();
         server.abort();

@@ -72,6 +72,18 @@ export const runnerRefusal = (auth: Verified, method: string, url: URL): string 
       if (parts[2] === "shares" && parts[3] === "children" && parts.length === 4 && method === "POST") {
         return undefined;
       }
+      if (parts[2] === "signing-keys" && parts.length === 3 && method === "GET") {
+        if (!isOrgCloudDevice(auth.deviceId)) return "personal cloud runners cannot access organization catalog";
+        return undefined;
+      }
+      if (
+        parts[2] === "catalog" &&
+        method === "GET" &&
+        (parts.length === 3 || (parts.length === 7 && parts[6] === "artifact"))
+      ) {
+        if (!isOrgCloudDevice(auth.deviceId)) return "personal cloud runners cannot access organization catalog";
+        return undefined;
+      }
       return "runner tokens cannot use this route";
     case "registry":
       if (parts[2] === "ws" || (parts[2] === "rows" && method === "GET") || (parts[2] === "push" && method === "POST")) {

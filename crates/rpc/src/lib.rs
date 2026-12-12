@@ -251,6 +251,14 @@ pub mod methods {
     pub const ORG_CLOUD_MEMBER_USAGE: &str = "OrgCloudMemberUsage";
     pub const ORG_CLOUD_SET_MEMBER_CAP: &str = "OrgCloudSetMemberCap";
     pub const ORG_VAULT_ENROLL_DEVICE: &str = "OrgVaultEnrollDevice";
+    pub const ORG_SIGNING_KEYS_LIST: &str = "OrgSigningKeysList";
+    pub const ORG_SIGNING_KEY_ADD: &str = "OrgSigningKeyAdd";
+    pub const ORG_SIGNING_KEY_REVOKE: &str = "OrgSigningKeyRevoke";
+    pub const ORG_CATALOG_LIST: &str = "OrgCatalogList";
+    pub const ORG_CATALOG_PUBLISH: &str = "OrgCatalogPublish";
+    pub const ORG_CATALOG_UPDATE: &str = "OrgCatalogUpdate";
+    pub const ORG_CATALOG_DELETE: &str = "OrgCatalogDelete";
+    pub const ORG_CATALOG_INSTALL: &str = "OrgCatalogInstall";
 
     pub const LIST_PLUGINS: &str = "ListPlugins";
     pub const WATCH_PLUGINS: &str = "WatchPlugins";
@@ -384,6 +392,14 @@ pub fn local_only(method: &str) -> bool {
             | methods::ORG_CLOUD_MEMBER_USAGE
             | methods::ORG_CLOUD_SET_MEMBER_CAP
             | methods::ORG_VAULT_ENROLL_DEVICE
+            | methods::ORG_SIGNING_KEYS_LIST
+            | methods::ORG_SIGNING_KEY_ADD
+            | methods::ORG_SIGNING_KEY_REVOKE
+            | methods::ORG_CATALOG_LIST
+            | methods::ORG_CATALOG_PUBLISH
+            | methods::ORG_CATALOG_UPDATE
+            | methods::ORG_CATALOG_DELETE
+            | methods::ORG_CATALOG_INSTALL
             | methods::UPSERT_MCP_SERVER
             | methods::SET_MCP_SERVER_ENABLED
             | methods::DELETE_MCP_SERVER
@@ -1160,6 +1176,14 @@ mod tests {
             methods::ORG_CLOUD_MEMBER_USAGE,
             methods::ORG_CLOUD_SET_MEMBER_CAP,
             methods::ORG_VAULT_ENROLL_DEVICE,
+            methods::ORG_SIGNING_KEYS_LIST,
+            methods::ORG_SIGNING_KEY_ADD,
+            methods::ORG_SIGNING_KEY_REVOKE,
+            methods::ORG_CATALOG_LIST,
+            methods::ORG_CATALOG_PUBLISH,
+            methods::ORG_CATALOG_UPDATE,
+            methods::ORG_CATALOG_DELETE,
+            methods::ORG_CATALOG_INSTALL,
         ] {
             assert!(local_only(method), "{method}");
             assert!(peer_refused(method, &serde_json::json!({})), "{method}");
